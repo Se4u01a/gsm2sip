@@ -98,6 +98,25 @@ std::string sendUdpSipAndRecv(int targetPort, const std::string& packetTemplate,
     return std::string(buf, static_cast<size_t>(n));
 }
 
+bool hasHeaderPrefix(const std::string& sipMessage, const std::string& prefix) {
+    size_t pos = 0;
+    while (pos < sipMessage.size()) {
+        size_t end = sipMessage.find("\r\n", pos);
+        if (end == std::string::npos) {
+            end = sipMessage.size();
+        }
+        const std::string line = sipMessage.substr(pos, end - pos);
+        if (line.empty()) {
+            break; // End of SIP headers
+        }
+        if (line.rfind(prefix, 0) == 0) {
+            return true;
+        }
+        pos = end + 2;
+    }
+    return false;
+}
+
 std::string extractAllowHeaderLine(const std::string& sipResponse) {
     size_t pos = 0;
     while (pos < sipResponse.size()) {
@@ -141,7 +160,7 @@ int main() {
         const int filterRc = gsm2sip::installSipFilter({"192.0.2.10"});
         EXPECT(filterRc == PJ_SUCCESS);
         EXPECT(gsm2sip::isSipFilterInstalled());
-        EXPECT(pjsip_cfg()->endpt.use_compact_form == PJ_TRUE);
+        EXPECT(pjsip_cfg()->endpt.use_compact_form == PJ_FALSE);
 
         pj::TransportConfig udpCfg;
         udpCfg.boundAddress = "127.0.0.1";
@@ -159,7 +178,7 @@ int main() {
         ep.audDevManager().setNullDev();
 
         // Live UDP security filter verification against real PJSIP transport:
-        // 1. Foreign OPTIONS -> stateless 403 Forbidden.
+        // 1. Foreign OPTIONS -> stateless 403 Forbidden with full SIP header names.
         const std::string foreignOptions =
             "OPTIONS sip:gateway@127.0.0.1:" + std::to_string(udpPort) + " SIP/2.0\r\n"
             "Via: SIP/2.0/UDP 127.0.0.1:{CLIENT_PORT};rport;branch=z9hG4bK-foreign-opt\r\n"
@@ -171,6 +190,16 @@ int main() {
             "Content-Length: 0\r\n\r\n";
         const std::string resp403 = sendUdpSipAndRecv(udpPort, foreignOptions, 1500);
         EXPECT(resp403.find("SIP/2.0 403") != std::string::npos);
+        EXPECT(hasHeaderPrefix(resp403, "Via:"));
+        EXPECT(hasHeaderPrefix(resp403, "From:"));
+        EXPECT(hasHeaderPrefix(resp403, "To:"));
+        EXPECT(hasHeaderPrefix(resp403, "Call-ID:"));
+        EXPECT(hasHeaderPrefix(resp403, "Content-Length:"));
+        EXPECT(!hasHeaderPrefix(resp403, "v:"));
+        EXPECT(!hasHeaderPrefix(resp403, "f:"));
+        EXPECT(!hasHeaderPrefix(resp403, "t:"));
+        EXPECT(!hasHeaderPrefix(resp403, "i:"));
+        EXPECT(!hasHeaderPrefix(resp403, "l:"));
 
         // 2. Foreign ACK -> silently dropped (RFC 3261: never respond to ACK).
         const std::string foreignAck =
@@ -185,7 +214,7 @@ int main() {
         const std::string respAck = sendUdpSipAndRecv(udpPort, foreignAck, 250);
         EXPECT(respAck.empty());
 
-        // 3. Allowed-IP SIP MESSAGE -> 405 Method Not Allowed with Allow header without MESSAGE.
+        // 3. Allowed-IP SIP MESSAGE -> 405 Method Not Allowed with full headers and Allow without MESSAGE.
         gsm2sip::updateAllowedServerIps({"127.0.0.1"});
         const std::string allowedMessage =
             "MESSAGE sip:gateway@127.0.0.1:" + std::to_string(udpPort) + " SIP/2.0\r\n"
@@ -200,6 +229,11 @@ int main() {
             "ping";
         const std::string resp405 = sendUdpSipAndRecv(udpPort, allowedMessage, 1500);
         EXPECT(resp405.find("SIP/2.0 405") != std::string::npos);
+        EXPECT(hasHeaderPrefix(resp405, "Via:"));
+        EXPECT(hasHeaderPrefix(resp405, "Call-ID:"));
+        EXPECT(hasHeaderPrefix(resp405, "Content-Length:"));
+        EXPECT(!hasHeaderPrefix(resp405, "v:"));
+        EXPECT(!hasHeaderPrefix(resp405, "l:"));
         const std::string allowLine = extractAllowHeaderLine(resp405);
         EXPECT(!allowLine.empty());
         EXPECT(allowLine.find("MESSAGE") == std::string::npos);

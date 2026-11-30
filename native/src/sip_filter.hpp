@@ -10,8 +10,10 @@ namespace gsm2sip {
  * PJSIP_MOD_PRIORITY_TSX_LAYER - 1 (must be called after libInit and BEFORE
  * creating transports).
  *
- * Also enables pjsip_cfg()->endpt.use_compact_form = PJ_TRUE so INVITE packets
- * stay compact (< 1300 bytes over UDP when possible).
+ * Explicitly disables RFC 3261 compact header names
+ * (pjsip_cfg()->endpt.use_compact_form = PJ_FALSE) so all SIP messages use full
+ * standard header names (Via, From, To, Call-ID, Contact, Content-Type,
+ * Content-Length); requests exceeding 1300 bytes fail over to TCP.
  *
  * Returns 0 (PJ_SUCCESS) on success, or a PJSIP status code on failure.
  */

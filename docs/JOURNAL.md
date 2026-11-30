@@ -157,3 +157,21 @@
 - Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon` — PASS (`BUILD SUCCESSFUL`, 0 предупреждений в новом/изменённом коде):
   - `testPjsipDebugUnitTest`: **66/66**;
   - `testLegacyDebugUnitTest`: **40/40**.
+---
+
+## 2026-12-01 — Этап 2.4: отключение 1-буквенных компактных SIP-заголовков (`use_compact_form = PJ_FALSE`)
+
+### Контекст и причина
+- Пользователь указал, что в исходящих SIP-пакетах приложения заголовки приходят в 1-буквенном сокращении RFC 3261 (`v:`, `i:`, `f:`, `t:`, `m:`, `l:`), и привёл эталонный вид SIP-пакета с полными именами заголовков (`Via:`, `From:`, `To:`, `Call-ID:`, `Contact:`, `Content-Type:`, `Content-Length:`).
+- По умолчанию в PJPROJECT 2.18 `PJSIP_ENCODE_SHORT_HNAME = 0` (`use_compact_form = PJ_FALSE`), но на Этапе 1.2 в `native/src/sip_filter.cpp` было явно выставлено `pjsip_cfg()->endpt.use_compact_form = PJ_TRUE`.
+
+### Что сделано
+- В `native/src/sip_filter.cpp` (`installSipFilter`) и `native/src/sip_filter.hpp` явно выставлен `pjsip_cfg()->endpt.use_compact_form = PJ_FALSE` (с минимальным набором MVP-кодеков и `textCount = 0` исходящий `INVITE` с полными заголовками остаётся ~1170 байт < 1300 байт UDP, а более крупные запросы автоматически уходят по TCP).
+- В `native/tests/test_pjsip_integration.cpp` добавлены проверки `use_compact_form == PJ_FALSE` и wire-level проверки живых UDP-ответов `403`/`405` (`Via:`, `From:`, `To:`, `Call-ID:`, `Content-Length:` присутствуют; 1-буквенные `v:`, `f:`, `t:`, `i:`, `l:` отсутствуют).
+- Обновлён KDoc в `PjSipEngine.kt`; пересобраны `app/src/pjsip/jniLibs/arm64-v8a/libpjsua2.so` и `app-pjsip-debug.apk`.
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`INVARIANTS OK (64 files checked)`, host CTest `2/2`).
+- Docker `cmake --build native/build-linux -j && ctest --test-dir native/build-linux --output-on-failure -V` — PASS (`3/3` в `1.63 s`: `frame_queue`, `sip_filter_policy`, `pjsip_integration`).
+- Docker `./native/build-pjsip.sh --target=android` — PASS (`libpjsua2.so` 7.1M, `libc++_shared.so` 1.8M, экспорты `nm -D` OK).
+- Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon` — PASS (`BUILD SUCCESSFUL`).

@@ -39,7 +39,7 @@
 
 - **Управление SIP:** один выделенный поток `sip-control`, зарегистрированный через `Endpoint.libRegisterThread`. PJSIP callbacks не блокируются и не выполняют root-команды; синхронно выполняются только требуемые библиотекой решения (создание `Call`, `603` на `REFER`, отклонение `Replaces`). Удаление `Call` (`delete()`) всегда переносится на `sip-control`.
 - **Аудиопоток (Этап 2 — `GSM_BRIDGE` по умолчанию):** PJMEDIA conference bridge (16 кГц, тактирование null-устройством, `sndAutoCloseTime=-1`) ↔ C++ `GsmAudioPort` (8 или 16 кГц, фиксируется на первом активном медиа вызова и не меняется при hold/re-INVITE) ↔ две lock-free SPSC `FrameQueue` (uplink/downlink) ↔ `DirectByteBuffer` JNI (`PjSipAudioFramePipe`) ↔ `GsmAudioEngine` (`GSM-Play` с `PlaybackPacer` и `GSM-Capt` на `THREAD_PRIORITY_URGENT_AUDIO`, `GSM-Diag` раз в 10 с). Медиапоток PJSIP **никогда** не вызывает Java/JNI, а аудиопотоки Kotlin **никогда** не вызывают `pjlib`/PJSUA2.
-- **Фильтрация входящего SIP:** `pjsip_module` (`native/src/sip_filter.cpp`) с приоритетом `PJSIP_MOD_PRIORITY_TSX_LAYER - 1`, регистрируемый до создания транспортов (плюс `use_compact_form = PJ_TRUE`):
+- **Фильтрация входящего SIP:** `pjsip_module` (`native/src/sip_filter.cpp`) с приоритетом `PJSIP_MOD_PRIORITY_TSX_LAYER - 1`, регистрируемый до создания транспортов (и явный `use_compact_form = PJ_FALSE` — полные имена SIP-заголовков `Via`, `From`, `To`, `Call-ID`, `Contact`, `Content-Type`, `Content-Length`; запросы > 1300 байт автоматически уходят по TCP):
   - чужой IP + не `ACK` → stateless `403 Forbidden`;
   - чужой IP + `ACK` → молчаливое поглощение;
   - разрешённый IP + `MESSAGE` → `405 Method Not Allowed` + `Allow` без `MESSAGE`;

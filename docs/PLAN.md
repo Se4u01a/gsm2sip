@@ -138,6 +138,21 @@
   - Docker Linux `ctest` — PASS (`3/3`);
   - Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug` — PASS (`66/66` pjsip + `40/40` legacy, 0 предупреждений в новом/изменённом коде).
 
+### 2.4. Полные имена SIP-заголовков вместо 1-буквенной компактной формы (`use_compact_form = PJ_FALSE`)
+- **Статус:** `DONE`
+- **Зависимости:** `2.3`
+- **Цель:** переключить исходящие SIP-запросы и ответы PJSIP со сжатых 1-буквенных заголовков RFC 3261 (`v:`, `f:`, `t:`, `i:`, `m:`, `l:`) на стандартные полные имена (`Via:`, `From:`, `To:`, `Call-ID:`, `Contact:`, `Content-Type:`, `Content-Length:`), чтобы пакеты соответствовали формату FreeSWITCH и читаемо логировались/трассировались; запросы длиннее порога 1300 байт по-прежнему уходят по TCP.
+- **Изменения:**
+  - `native/src/sip_filter.cpp` / `native/src/sip_filter.hpp`: явно установлен `pjsip_cfg()->endpt.use_compact_form = PJ_FALSE`.
+  - `native/tests/test_pjsip_integration.cpp`: проверка `use_compact_form == PJ_FALSE` и wire-level проверки живых UDP-ответов `403`/`405` на наличие `Via:`, `From:`, `To:`, `Call-ID:`, `Content-Length:` и отсутствие 1-буквенных заголовков `v:`, `f:`, `t:`, `i:`, `l:`.
+  - `app/src/pjsip/java/com/callagent/gateway/pjsip/PjSipEngine.kt`: обновлён KDoc.
+  - Пересобран `app/src/pjsip/jniLibs/arm64-v8a/libpjsua2.so` (`./native/build-pjsip.sh --target=android`) и пересобран `app-pjsip-debug.apk`.
+- **Критерии приёмки:**
+  - `.\tools\Dev.ps1 check` — PASS (`64` файла, `2/2` host C++ теста);
+  - Docker Linux `ctest` — PASS (`3/3`, включая wire-level проверку полных заголовков в `pjsip_integration`);
+  - Docker `./native/build-pjsip.sh --target=android` — PASS (`libpjsua2.so` 7.1M, экспорты `nm -D` OK);
+  - Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug` — PASS.
+
 ---
 
 ## Этап 3 — Все сценарии звонков, DTMF, re-INVITE/UPDATE, RTP-таймаут, SMS БД (`planned`)

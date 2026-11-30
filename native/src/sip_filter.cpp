@@ -160,8 +160,10 @@ pjsip_module g_filterModule = {
 int installSipFilter(const std::vector<std::string>& allowedServerIps) {
     g_policy.setAllowedIps(allowedServerIps);
 
-    // Enable compact SIP header form to keep INVITE size comfortably below 1300 bytes over UDP.
-    pjsip_cfg()->endpt.use_compact_form = PJ_TRUE;
+    // Always use standard full SIP header names (Via, From, To, Call-ID, Contact,
+    // Content-Type, Content-Length) rather than RFC 3261 1-letter compact forms.
+    // Requests exceeding PJSIP_UDP_SIZE_THRESHOLD (1300 bytes) fail over to TCP.
+    pjsip_cfg()->endpt.use_compact_form = PJ_FALSE;
 
     if (g_installed.load(std::memory_order_acquire)) {
         return PJ_SUCCESS;

@@ -69,7 +69,7 @@ import java.util.concurrent.atomic.AtomicLong
  *    instances are held explicitly; `delete()` is ALWAYS called on `sip-control` and NEVER from
  *    inside a PJSIP callback or JVM finalizer.
  *  - Custom C++ SIP security filter (stateless 403 / silent foreign ACK drop / 405 on MESSAGE /
- *    Allow stripping / compact SIP form) is installed BEFORE transports are created.
+ *    Allow stripping / full SIP header names) is installed BEFORE transports are created.
  *  - MVP codecs only: PCMA (255), PCMU (250), G722 (245); all others priority 0.
  *  - No TLS, no SRTP, no STUN, no video, no text (`textCount = 0`).
  *  - Default audio mode ([Stage1AudioMode.GSM_BRIDGE]) binds each call to a persistent native
