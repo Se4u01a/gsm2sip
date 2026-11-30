@@ -11,11 +11,21 @@ local.properties
 build/
 app/build/
 
+# Native PJSIP build & generated artifacts (reproduced by native/build-pjsip.sh)
+native/.deps/
+native/build/
+native/build-host/
+native/build-linux/
+native/build-android/
+native/out/
+app/src/pjsip/java/org/pjsip/
+app/src/pjsip/jniLibs/
 
 # IDE
 .idea/
 *.iml
 .vscode/
+compile_commands.json
 
 # abox_pos kernel module build (the shipped copy is magisk/abox_pos.ko)
 tools/abox-pos/*.ko

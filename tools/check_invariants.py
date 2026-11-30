@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Fast (< 1s) architectural and hygiene invariant checks for gsm2sip."""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import sys
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+# Directories and files owned by the PJSIP migration & engineering scaffold.
+MANAGED_FILES = [
+    "AGENTS.md",
+    ".gitattributes",
+    ".editorconfig",
+    ".gitignore",
+    ".githooks/pre-commit",
+    "tools/check_invariants.py",
+    "tools/Dev.ps1",
+]
+
+MANAGED_DIRS = [
+    "docs",
+    "native/src",
+    "native/tests",
+    "app/src/main/java/com/callagent/gateway/sip/engine",
+    "app/src/test/java/com/callagent/gateway/sip/engine",
+    "app/src/pjsip",
+    "app/src/legacy",
+]
+
+NATIVE_TOP_FILES = [
+    "native/Dockerfile",
+    "native/CMakeLists.txt",
+    "native/config_site.h",
+    "native/build-pjsip.sh",
+]
+
+CRLF_EXTS = {".ps1", ".ini", ".cmd"}
+TEXT_EXTS = {
+    ".h", ".hpp", ".c", ".cpp", ".kt", ".kts", ".java", ".xml", ".sh",
+    ".py", ".md", ".json", ".yml", ".yaml", ".toml", ".ps1", ".ini",
+    ".txt", ".map",
+}
+TEXT_NAMES = {
+    "Dockerfile", "CMakeLists.txt", "pre-commit",
+    ".gitignore", ".gitattributes", ".editorconfig",
+}
+
+EXPECTED_PJSIP_TAG = "2.18"
+EXPECTED_PJSIP_COMMIT = "bd4a7189d83d94237b6f42f3b8274664dbe6ff94"
+
+
+def collect_managed_files() -> list[pathlib.Path]:
+    files: set[pathlib.Path] = set()
+    for rel in MANAGED_FILES + NATIVE_TOP_FILES:
+        p = ROOT / rel
+        if p.is_file():
+            files.add(p)
+    for rel_dir in MANAGED_DIRS:
+        d = ROOT / rel_dir
+        if not d.is_dir():
+            continue
+        for p in d.rglob("*"):
+            if not p.is_file():
+                continue
+            # Ignore generated SWIG bindings under app/src/pjsip/java/org/pjsip
+            rel_posix = p.relative_to(ROOT).as_posix()
+            if rel_posix.startswith("app/src/pjsip/java/org/pjsip/"):
+                continue
+            if rel_posix.startswith("app/src/pjsip/jniLibs/"):
+                continue
+            if p.suffix.lower() in TEXT_EXTS or p.name in TEXT_NAMES:
+                files.add(p)
+    return sorted(files)
+
+
+def check_file_hygiene(errors: list[str]) -> int:
+    files = collect_managed_files()
+    for p in files:
+        rel = p.relative_to(ROOT).as_posix()
+        raw = p.read_bytes()
+
+        if raw.startswith(b"\xef\xbb\xbf"):
+            errors.append(f"[BOM] UTF-8 BOM forbidden: {rel}")
+
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            errors.append(f"[UTF8] Invalid UTF-8 in {rel}: {exc}")
+            continue
+
+        has_crlf = b"\r\n" in raw
+        has_bare_lf = b"\n" in raw.replace(b"\r\n", b"")
+        if has_crlf and has_bare_lf:
+            errors.append(f"[EOL] Mixed CRLF and LF line endings in {rel}")
+        elif p.suffix.lower() in CRLF_EXTS:
+            if has_bare_lf:
+                errors.append(f"[EOL] Expected CRLF line endings in {rel}")
+        else:
+            if has_crlf:
+                errors.append(f"[EOL] Expected LF line endings in {rel}")
+
+        if p.suffix.lower() == ".ps1":
+            non_ascii = [(idx + 1, ch) for idx, ch in enumerate(text) if ord(ch) >= 128]
+            if non_ascii:
+                pos, ch = non_ascii[0]
+                errors.append(
+                    f"[PS1-ASCII] Non-ASCII char U+{ord(ch):04X} at offset {pos} in {rel}"
+                )
+    return len(files)
+
+
+def check_architecture_boundaries(errors: list[str]) -> None:
+    # 1. No org.pjsip.pjsua2 imports outside app/src/pjsip/
+    for base in ("app/src/main", "app/src/legacy", "app/src/test"):
+        d = ROOT / base
+        if not d.is_dir():
+            continue
+        for p in d.rglob("*.kt"):
+            rel = p.relative_to(ROOT).as_posix()
+            text = p.read_text(encoding="utf-8")
+            if re.search(r"^\s*import\s+org\.pjsip\.pjsua2\b", text, re.MULTILINE):
+                errors.append(
+                    f"[ARCH] Forbidden org.pjsip.pjsua2 import outside app/src/pjsip/: {rel}"
+                )
+
+    # 2. No legacy SipClient / SipCall / RtpSession imports inside app/src/pjsip/
+    pjsip_dir = ROOT / "app/src/pjsip"
+    if pjsip_dir.is_dir():
+        forbidden = (
+            "com.callagent.gateway.sip.SipClient",
+            "com.callagent.gateway.sip.SipCall",
+            "com.callagent.gateway.sip.SipBuilder",
+            "com.callagent.gateway.rtp.RtpSession",
+        )
+        for p in pjsip_dir.rglob("*.kt"):
+            rel = p.relative_to(ROOT).as_posix()
+            text = p.read_text(encoding="utf-8")
+            for sym in forbidden:
+                if f"import {sym}" in text:
+                    errors.append(
+                        f"[ARCH] Single-stack violation: {rel} imports legacy {sym}"
+                    )
+
+    # 3. Domain sip/engine layer must not import android.* or org.pjsip.*
+    engine_dir = ROOT / "app/src/main/java/com/callagent/gateway/sip/engine"
+    if engine_dir.is_dir():
+        for p in engine_dir.rglob("*.kt"):
+            rel = p.relative_to(ROOT).as_posix()
+            text = p.read_text(encoding="utf-8")
+            if re.search(r"^\s*import\s+android\.", text, re.MULTILINE):
+                errors.append(
+                    f"[DOMAIN] Pure sip.engine file must not import android.*: {rel}"
+                )
+            if re.search(r"^\s*import\s+org\.pjsip\.", text, re.MULTILINE):
+                errors.append(
+                    f"[DOMAIN] Pure sip.engine file must not import org.pjsip.*: {rel}"
+                )
+
+
+def check_native_contracts(errors: list[str]) -> None:
+    build_sh = ROOT / "native/build-pjsip.sh"
+    if build_sh.is_file():
+        text = build_sh.read_text(encoding="utf-8")
+        if EXPECTED_PJSIP_TAG not in text:
+            errors.append(f"[NATIVE] build-pjsip.sh must pin PJPROJECT tag {EXPECTED_PJSIP_TAG}")
+        if EXPECTED_PJSIP_COMMIT not in text:
+            errors.append(
+                f"[NATIVE] build-pjsip.sh must verify PJPROJECT commit {EXPECTED_PJSIP_COMMIT}"
+            )
+        if "arm64-v8a" not in text:
+            errors.append("[NATIVE] build-pjsip.sh must target arm64-v8a")
+        if "android-26" not in text:
+            errors.append("[NATIVE] build-pjsip.sh must set APP_PLATFORM=android-26")
+
+    cfg = ROOT / "native/config_site.h"
+    if cfg.is_file():
+        text = cfg.read_text(encoding="utf-8")
+        required_macros = [
+            "PJMEDIA_HAS_VIDEO 0",
+            "PJ_HAS_SSL_SOCK 0",
+            "PJMEDIA_HAS_SRTP 0",
+            "PJMEDIA_HAS_G711_CODEC 1",
+            "PJMEDIA_HAS_G722_CODEC 1",
+            "PJMEDIA_HAS_L16_CODEC 0",
+            "PJMEDIA_HAS_GSM_CODEC 0",
+            "PJMEDIA_HAS_SPEEX_CODEC 0",
+            "PJMEDIA_HAS_ILBC_CODEC 0",
+            "PJMEDIA_SDP_NEG_PREFER_REMOTE_CODEC_ORDER 1",
+        ]
+        for macro in required_macros:
+            if macro not in text:
+                errors.append(f"[CONFIG] native/config_site.h missing required define: {macro}")
+        if "PJMEDIA_RESAMPLE_NONE" in text and re.search(
+            r"^\s*#define\s+PJMEDIA_RESAMPLE_IMP\s+PJMEDIA_RESAMPLE_NONE", text, re.MULTILINE
+        ):
+            errors.append("[CONFIG] Resampling MUST NOT be disabled (breaks 8kHz G.711 on 16kHz bridge)")
+
+    # FrameQueue must never include pjlib headers
+    fq = ROOT / "native/src/frame_queue.hpp"
+    if fq.is_file():
+        text = fq.read_text(encoding="utf-8")
+        if re.search(r'#include\s*[<"]pj', text):
+            errors.append("[NATIVE] frame_queue.hpp must not include pjlib/pjmedia headers")
+
+
+def check_docs_sanity(errors: list[str]) -> None:
+    placeholder_re = re.compile(r"<(?:укажи|укажите|команда|пример|ссылка)")
+    for rel in (
+        "AGENTS.md",
+        "docs/PLAN.md",
+        "docs/STATUS.md",
+        "docs/ARCHITECTURE.md",
+        "docs/TESTING.md",
+        "docs/JOURNAL.md",
+    ):
+        p = ROOT / rel
+        if not p.is_file():
+            errors.append(f"[DOCS] Missing required doc file: {rel}")
+            continue
+        text = p.read_text(encoding="utf-8")
+        # Ignore HTML template comments
+        text_no_comments = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+        match = placeholder_re.search(text_no_comments)
+        if match:
+            errors.append(f"[DOCS] Unfilled template placeholder '{match.group(0)}' in {rel}")
+
+
+def main() -> int:
+    t0 = time.monotonic()
+    errors: list[str] = []
+
+    checked_count = check_file_hygiene(errors)
+    check_architecture_boundaries(errors)
+    check_native_contracts(errors)
+    check_docs_sanity(errors)
+
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    if errors:
+        print(f"INVARIANTS FAILED ({len(errors)} issue(s), {checked_count} files, {elapsed_ms:.0f} ms):")
+        for err in errors:
+            print(f"  - {err}")
+        return 1
+
+    print(f"INVARIANTS OK ({checked_count} files checked in {elapsed_ms:.0f} ms)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
