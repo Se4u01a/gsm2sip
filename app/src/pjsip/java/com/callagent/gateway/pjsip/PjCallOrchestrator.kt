@@ -19,6 +19,9 @@ import com.callagent.gateway.sip.engine.BridgeListener
 import com.callagent.gateway.sip.engine.BridgeState
 import com.callagent.gateway.sip.engine.CallMediaReadinessTracker
 import com.callagent.gateway.sip.engine.DtmfTimestampTracker
+import com.callagent.gateway.sip.engine.GsmDisconnectKind
+import com.callagent.gateway.sip.engine.GsmDisconnectSipMapper
+import com.callagent.gateway.sip.engine.RtpInactivityMonitor
 import com.callagent.gateway.sip.engine.SipCallEndInfo
 import com.callagent.gateway.sip.engine.SipCallHandle
 import com.callagent.gateway.sip.engine.SipCallProgressState
@@ -30,19 +33,25 @@ import com.callagent.gateway.sip.engine.Stage1AudioMode
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Call orchestrator for PJSIP 2.18 (Stage 2 GSM <-> SIP audio bridge).
+ * Call orchestrator for PJSIP 2.18 (Stage 2–3 GSM <-> SIP audio bridge).
  *
  * Responsibilities:
- *  - Signaling state machine, single-call arbitration, timeouts, DTMF RFC 4733 -> Telecom relay.
+ *  - Signaling state machine, single-call arbitration, 30 s no-provisional / 70 s answer
+ *    timeouts with transient retries (GSM -> SIP), 45 s GSM dial timeout (SIP -> GSM),
+ *    RFC 3261 disconnect-cause mapping ([GsmDisconnectSipMapper]), GSM `STATE_DISCONNECTING`
+ *    immediate teardown + 250 ms GSM state watchdog, and DTMF RFC 4733 -> Telecom relay.
  *  - Starting and stopping [GsmAudioSession] (production [GsmAudioEngine]) when a call reaches
  *    [BridgeState.BRIDGED] in [Stage1AudioMode.GSM_BRIDGE] mode, without restarting it across
- *    hold / resume / re-INVITE.
+ *    hold / resume / re-INVITE / UPDATE.
+ *  - Hold-aware 30 s RTP inactivity watchdog ([RtpInactivityMonitor]) that tears down dead
+ *    active calls while never firing during local/remote hold or media renegotiation.
  *  - Waiting for Qualcomm AudioFlinger `AUDIO_DEVICE_OUT_TELEPHONY_TX` HAL drain after audio
  *    teardown (independent of call generation) and holding both incoming GSM and incoming SIP
  *    calls until the HAL output returns to standby.
@@ -71,8 +80,20 @@ class PjCallOrchestrator(
   private val gsmAnswerer: (Call) -> Unit = { call -> GsmCallManager.answerCall(call) },
   private val gsmRejecter: (Call) -> Unit = { call -> GsmCallManager.rejectCall(call) },
   private val gsmHanger: (Call) -> Unit = { call -> GsmCallManager.hangupCall(call) },
+  private val disconnectCauseProvider: () -> DisconnectCause? = { GsmCallManager.lastDisconnectCause },
+  private val dtmfBeginSink: (Char) -> Unit = { digit -> GsmCallManager.dtmfRelay.begin(digit) },
+  private val dtmfEndSink: (Char) -> Unit = { digit -> GsmCallManager.dtmfRelay.end(digit) },
+  private val dtmfCancelSink: () -> Unit = { GsmCallManager.dtmfRelay.cancel() },
+  private val nowMsProvider: () -> Long = { System.currentTimeMillis() },
   private val halDrainPollIntervalMs: Long = HAL_DRAIN_POLL_INTERVAL_MS,
-  private val audioReadyWaitTimeoutMs: Long = AUDIO_READY_WAIT_TIMEOUT_MS
+  private val audioReadyWaitTimeoutMs: Long = AUDIO_READY_WAIT_TIMEOUT_MS,
+  private val sipProvisionalTimeoutMs: Long = SIP_PROVISIONAL_TIMEOUT_MS,
+  private val sipAnswerTimeoutMs: Long = SIP_ANSWER_TIMEOUT_MS,
+  private val sipRetryDelayMs: Long = SIP_RETRY_DELAY_MS,
+  private val gsmDialTimeoutMs: Long = GSM_DIAL_TIMEOUT_MS,
+  private val gsmWatchdogIntervalMs: Long = GSM_WATCHDOG_INTERVAL_MS,
+  private val rtpInactivityTimeoutMs: Long = RtpInactivityMonitor.DEFAULT_TIMEOUT_MS,
+  private val rtpWatchdogIntervalMs: Long = RTP_WATCHDOG_INTERVAL_MS
 ) : SipEngine.Listener, GsmCallManager.Listener {
 
   @Volatile
@@ -122,9 +143,15 @@ class PjCallOrchestrator(
   private val callGeneration = AtomicLong(0L)
   private val audioDrainGeneration = AtomicLong(0L)
   private val mediaReadiness = CallMediaReadinessTracker()
+  private val rtpMonitor = RtpInactivityMonitor(rtpInactivityTimeoutMs)
   private val dtmfTracker = DtmfTimestampTracker(
-    onBegin = { digit -> GsmCallManager.dtmfRelay.begin(digit) },
-    onEnd = { digit -> GsmCallManager.dtmfRelay.end(digit) }
+    onBegin = { digit ->
+      emitLog("DTMF RFC4733 -> GSM begin=$digit")
+      dtmfBeginSink(digit)
+    },
+    onEnd = { digit ->
+      dtmfEndSink(digit)
+    }
   )
 
   @Volatile
@@ -150,6 +177,12 @@ class PjCallOrchestrator(
 
   @Volatile
   private var currentIncomingCaller: String? = null
+
+  @Volatile
+  private var gsmStateWatchdog: ScheduledFuture<*>? = null
+
+  @Volatile
+  private var rtpWatchdog: ScheduledFuture<*>? = null
 
   fun start() {
     stopped.set(false)
@@ -264,6 +297,7 @@ class PjCallOrchestrator(
     val gen = callGeneration.incrementAndGet()
     activeSipCall = invite.handle
     mediaReadiness.reset()
+    rtpMonitor.reset()
     dtmfTracker.reset()
     sipEngine.sendRinging(invite.handle)
 
@@ -308,7 +342,9 @@ class PjCallOrchestrator(
     when (state) {
       SipCallProgressState.EARLY -> {
         if (bridgeState == BridgeState.SIP_CALLING) {
-          setState(BridgeState.SIP_RINGING, "SIP ringing ($statusCode)")
+          val label = if (statusCode == 183) "SIP early media (183)" else "SIP ringing ($statusCode)"
+          setState(BridgeState.SIP_RINGING, label)
+          scheduleSipAnswerTimeout(callGeneration.get())
         }
       }
 
@@ -335,11 +371,28 @@ class PjCallOrchestrator(
     handle: SipCallHandle,
     callConfSlot: Int,
     codecName: String,
-    clockRateHz: Int
+    clockRateHz: Int,
+    onHold: Boolean
   ) = dispatch {
     if (activeSipCall != handle) return@dispatch
-    val snap = mediaReadiness.onMediaActive(callConfSlot, codecName, clockRateHz)
-    emitLog("Media ready: slot=$callConfSlot codec=$codecName/${clockRateHz}Hz confirmed=${snap.callConfirmed}")
+    val snap = mediaReadiness.onMediaActive(callConfSlot, codecName, clockRateHz, onHold = onHold)
+    if (rtpMonitor.isArmed) {
+      val wasHold = rtpMonitor.isOnHold
+      rtpMonitor.setHold(onHold, nowMsProvider())
+      if (wasHold != onHold) {
+        emitLog(
+          if (onHold) {
+            "SIP media ON HOLD (RTP timeout paused)"
+          } else {
+            "SIP media RESUMED (RTP timeout active)"
+          }
+        )
+      }
+    }
+    emitLog(
+      "Media ready: slot=$callConfSlot codec=$codecName/${clockRateHz}Hz " +
+        "confirmed=${snap.callConfirmed} hold=$onHold"
+    )
     updateBridgeReadiness(snap)
   }
 
@@ -353,11 +406,16 @@ class PjCallOrchestrator(
       snap.isReadyForFullGsmBridge
     }
     if (ready && bridgeState != BridgeState.BRIDGED) {
+      val gen = callGeneration.get()
+      val sip = activeSipCall
       setState(BridgeState.BRIDGED, "Bridged (${snap.codecName}/${snap.clockRateHz}Hz)")
+      if (sip != null) {
+        rtpMonitor.arm(nowMsProvider(), initialOnHold = snap.mediaOnHold)
+        startRtpWatchdog(gen, sip)
+      }
       if (!isSipOnly && audioMode == Stage1AudioMode.GSM_BRIDGE && activeAudioSession == null) {
-        val sip = activeSipCall
         if (sip != null) {
-          startGsmAudioForBridgedCall(callGeneration.get(), sip, snap.clockRateHz)
+          startGsmAudioForBridgedCall(gen, sip, snap.clockRateHz)
         }
       }
     }
@@ -366,6 +424,10 @@ class PjCallOrchestrator(
   override fun onCallMediaInactive(handle: SipCallHandle) = dispatch {
     if (activeSipCall != handle) return@dispatch
     mediaReadiness.onMediaInactive()
+    if (rtpMonitor.isArmed && !rtpMonitor.isOnHold) {
+      rtpMonitor.setHold(true, nowMsProvider())
+      emitLog("SIP media INACTIVE (RTP timeout paused)")
+    }
   }
 
   override fun onCallEnded(info: SipCallEndInfo) = dispatch {
@@ -375,25 +437,8 @@ class PjCallOrchestrator(
       pendingOutgoingSip = null
     }
 
-    val gsm = activeGsmCall
-    // Retry GSM -> SIP on transient failure (0 / 408 / 500 / 503 / 504) while GSM is still ringing.
     val isTransient = info.statusCode in TRANSIENT_SIP_CODES
-    if (gsm != null &&
-      callStateOf(gsm) == Call.STATE_RINGING &&
-      isTransient &&
-      sipRetryCount < MAX_SIP_RETRIES &&
-      (bridgeState == BridgeState.SIP_CALLING ||
-        bridgeState == BridgeState.SIP_RINGING)
-    ) {
-      sipRetryCount++
-      val attempt = sipRetryCount
-      val gen = callGeneration.get()
-      emitLog("SIP attempt failed (${info.statusCode} ${info.reason}); scheduling retry $attempt/$MAX_SIP_RETRIES")
-      scheduleForGeneration(gen, SIP_RETRY_DELAY_MS) {
-        if (activeGsmCall === gsm && callStateOf(gsm) == Call.STATE_RINGING) {
-          placeInboundSipLeg(currentIncomingCaller, gsm)
-        }
-      }
+    if (isTransient && tryScheduleSipRetry(callGeneration.get(), info.statusCode, info.reason)) {
       return@dispatch
     }
 
@@ -402,6 +447,7 @@ class PjCallOrchestrator(
 
   override fun onDtmfReceived(event: SipDtmfEvent) = dispatch {
     if (activeSipCall != event.handle) return@dispatch
+    if (activeGsmCall == null && bridgeState != BridgeState.BRIDGED) return@dispatch
     dtmfTracker.onEvent(event)
   }
 
@@ -446,16 +492,16 @@ class PjCallOrchestrator(
     if (activeGsmCall == null && bridgeState != BridgeState.GSM_DIALING) return@dispatch
     if (activeGsmCall != null && activeGsmCall !== call) return@dispatch
     activeGsmCall = call
+    val gen = callGeneration.get()
+    ensureGsmStateWatchdog(gen)
     val snap = mediaReadiness.onGsmActive()
 
     if (bridgeState == BridgeState.GSM_DIALING) {
       val sip = activeSipCall
-      val gen = callGeneration.get()
       setState(BridgeState.GSM_ANSWERED, "GSM active")
       if (sip == null) {
         // The local dialler originated the GSM leg.
-        placeInboundSipLeg(GsmCallManager.callerOf(call).first, call)
-        scheduleSipAnswerTimeout(gen)
+        placeInboundSipLeg(GsmCallManager.callerOf(call).first, call, gen)
       } else {
         sipEngine.answer(sip)
       }
@@ -469,6 +515,19 @@ class PjCallOrchestrator(
       (state == Call.STATE_DIALING || state == Call.STATE_CONNECTING || state == Call.STATE_SELECT_PHONE_ACCOUNT)
     ) {
       activeGsmCall = call
+      ensureGsmStateWatchdog(callGeneration.get())
+      return@dispatch
+    }
+
+    val isTracked = activeGsmCall === call || (activeGsmCall == null && bridgeState == BridgeState.GSM_DIALING)
+    if (!isTracked || bridgeState == BridgeState.IDLE) return@dispatch
+
+    when (state) {
+      Call.STATE_DISCONNECTED -> handleGsmTerminated(call, "GSM call disconnected")
+      Call.STATE_DISCONNECTING -> {
+        // Telecom can remain in DISCONNECTING after the radio has already released the call.
+        handleGsmTerminated(call, "GSM call disconnecting")
+      }
     }
   }
 
@@ -480,15 +539,99 @@ class PjCallOrchestrator(
     }
     val matchesPendingDial = activeGsmCall == null && bridgeState == BridgeState.GSM_DIALING
     if (activeGsmCall !== call && !matchesPendingDial) return@dispatch
-    activeGsmCall = null
+    handleGsmTerminated(call, "GSM call ended")
+  }
+
+  private fun handleGsmTerminated(call: Call, reason: String) {
+    if (activeGsmCall === call) {
+      activeGsmCall = null
+    }
     val sip = activeSipCall
     if (sip != null && bridgeState == BridgeState.GSM_DIALING) {
-      val (code, reason) = mapDisconnectCauseToSip(GsmCallManager.lastDisconnectCause)
-      emitLog("GSM call ended before answer (cause=${GsmCallManager.lastDisconnectCause?.code}) -> SIP $code $reason")
-      sipEngine.reject(sip, code, reason)
+      val cause = disconnectCauseProvider()
+      val mapped = mapDisconnectCauseToSip(cause)
+      emitLog(
+        "GSM call ended before answer (code=${cause?.code}, reason=${cause?.reason}) -> " +
+          "SIP ${mapped.statusCode} ${mapped.reasonPhrase}"
+      )
+      sipEngine.reject(sip, mapped.statusCode, mapped.reasonPhrase)
       activeSipCall = null
     }
-    tearDown("GSM call ended")
+    tearDown(reason)
+  }
+
+  // ── Watchdogs (GSM state + hold-aware 30s RTP inactivity) ───────────
+
+  private fun ensureGsmStateWatchdog(gen: Long) {
+    if (gsmWatchdogIntervalMs <= 0L) return
+    val existing = gsmStateWatchdog
+    if (existing != null && !existing.isCancelled && !existing.isDone) return
+    synchronized(events) {
+      if (events.isShutdown) return
+      gsmStateWatchdog = events.scheduleWithFixedDelay({
+        if (callGeneration.get() != gen ||
+          bridgeState == BridgeState.IDLE ||
+          bridgeState == BridgeState.TEARING_DOWN
+        ) {
+          cancelGsmStateWatchdog()
+          return@scheduleWithFixedDelay
+        }
+        val call = activeGsmCall ?: return@scheduleWithFixedDelay
+        val state = try {
+          callStateOf(call)
+        } catch (e: Exception) {
+          Log.w(TAG, "Unable to read GSM call state: ${e.message}")
+          return@scheduleWithFixedDelay
+        }
+        if (state == Call.STATE_DISCONNECTING || state == Call.STATE_DISCONNECTED) {
+          emitLog("GSM watchdog detected call end (state=$state)")
+          handleGsmTerminated(call, "GSM call disconnected (watchdog)")
+        }
+      }, gsmWatchdogIntervalMs, gsmWatchdogIntervalMs, TimeUnit.MILLISECONDS)
+    }
+  }
+
+  private fun cancelGsmStateWatchdog() {
+    gsmStateWatchdog?.cancel(false)
+    gsmStateWatchdog = null
+  }
+
+  private fun startRtpWatchdog(gen: Long, handle: SipCallHandle) {
+    cancelRtpWatchdog()
+    if (rtpWatchdogIntervalMs <= 0L) return
+    synchronized(events) {
+      if (events.isShutdown) return
+      rtpWatchdog = events.scheduleWithFixedDelay({
+        if (callGeneration.get() != gen ||
+          bridgeState != BridgeState.BRIDGED ||
+          activeSipCall != handle
+        ) {
+          cancelRtpWatchdog()
+          return@scheduleWithFixedDelay
+        }
+        val nowMs = nowMsProvider()
+        if (rtpMonitor.isOnHold) {
+          rtpMonitor.evaluate(null, nowMs)
+          return@scheduleWithFixedDelay
+        }
+        val stats = try {
+          sipEngine.getCallStreamStats(handle)
+        } catch (e: Exception) {
+          Log.w(TAG, "RTP watchdog getCallStreamStats failed: ${e.message}")
+          null
+        }
+        if (rtpMonitor.evaluate(stats?.rxPackets, nowMs)) {
+          val sec = rtpInactivityTimeoutMs / 1000L
+          emitLog("RTP inactivity timeout (${sec}s without incoming RTP) -> tearing down call")
+          tearDown("RTP inactivity timeout (${sec}s)")
+        }
+      }, rtpWatchdogIntervalMs, rtpWatchdogIntervalMs, TimeUnit.MILLISECONDS)
+    }
+  }
+
+  private fun cancelRtpWatchdog() {
+    rtpWatchdog?.cancel(false)
+    rtpWatchdog = null
   }
 
   // ── GSM audio lifecycle & Qualcomm HAL drain ────────────────────────
@@ -644,11 +787,12 @@ class PjCallOrchestrator(
     sipRetryCount = 0
     currentIncomingCaller = GsmCallManager.callerOf(call).first
     mediaReadiness.reset()
+    rtpMonitor.reset()
     dtmfTracker.reset()
     setState(BridgeState.GSM_RINGING, "GSM call from $number")
+    ensureGsmStateWatchdog(gen)
 
-    placeInboundSipLeg(currentIncomingCaller, call)
-    scheduleSipAnswerTimeout(gen)
+    placeInboundSipLeg(currentIncomingCaller, call, gen)
   }
 
   private fun dialGsmForIncomingSip(invite: SipIncomingInvite, gen: Long) {
@@ -663,9 +807,9 @@ class PjCallOrchestrator(
       return
     }
 
-    scheduleForGeneration(gen, GSM_DIAL_TIMEOUT_MS) {
+    scheduleForGeneration(gen, gsmDialTimeoutMs) {
       if (bridgeState == BridgeState.GSM_DIALING) {
-        emitLog("GSM dial timeout (45s) -> replying 408 Request Timeout")
+        emitLog("GSM dial timeout (${gsmDialTimeoutMs / 1000}s) -> replying 408 Request Timeout")
         activeSipCall?.let { sipEngine.reject(it, 408, "Request Timeout") }
         activeSipCall = null
         tearDown("GSM dial timeout")
@@ -676,39 +820,75 @@ class PjCallOrchestrator(
   private fun startDiallerCall(number: String) {
     val gen = callGeneration.incrementAndGet()
     mediaReadiness.reset()
+    rtpMonitor.reset()
     dtmfTracker.reset()
     setState(BridgeState.GSM_DIALING, "Dialing $number")
     val ok = gsmDialer(number, null, false)
     if (!ok) {
       tearDown("Failed to place GSM call to $number")
     } else {
-      scheduleForGeneration(gen, GSM_DIAL_TIMEOUT_MS) {
+      scheduleForGeneration(gen, gsmDialTimeoutMs) {
         if (bridgeState == BridgeState.GSM_DIALING) {
-          tearDown("GSM dial timeout (45s)")
+          tearDown("GSM dial timeout (${gsmDialTimeoutMs / 1000}s)")
+        }
+      }
+    }
+  }
+
+  private fun tryScheduleSipRetry(gen: Long, statusCode: Int, reason: String): Boolean {
+    val gsm = activeGsmCall ?: return false
+    if (callStateOf(gsm) != Call.STATE_RINGING) return false
+    if (sipRetryCount >= MAX_SIP_RETRIES) return false
+    if (bridgeState != BridgeState.SIP_CALLING && bridgeState != BridgeState.SIP_RINGING) return false
+
+    sipRetryCount++
+    val attempt = sipRetryCount
+    emitLog("SIP attempt failed ($statusCode $reason); scheduling retry $attempt/$MAX_SIP_RETRIES")
+    scheduleForGeneration(gen, sipRetryDelayMs) {
+      if (activeGsmCall === gsm && callStateOf(gsm) == Call.STATE_RINGING) {
+        placeInboundSipLeg(currentIncomingCaller, gsm, gen)
+      }
+    }
+    return true
+  }
+
+  private fun scheduleSipProvisionalTimeout(gen: Long, handle: SipCallHandle) {
+    scheduleForGeneration(gen, sipProvisionalTimeoutMs) {
+      if (activeSipCall == handle && bridgeState == BridgeState.SIP_CALLING) {
+        emitLog("SIP provisional timeout (${sipProvisionalTimeoutMs / 1000}s without 180/183)")
+        // Clear activeSipCall before hangup so the resulting onCallEnded does not double-retry.
+        activeSipCall = null
+        sipEngine.hangup(handle, 408, "Request Timeout")
+        if (!tryScheduleSipRetry(gen, 408, "Provisional Timeout")) {
+          tearDown("SIP provisional timeout (${sipProvisionalTimeoutMs / 1000}s)")
         }
       }
     }
   }
 
   private fun scheduleSipAnswerTimeout(gen: Long) {
-    scheduleForGeneration(gen, SIP_ANSWER_TIMEOUT_MS) {
+    scheduleForGeneration(gen, sipAnswerTimeoutMs) {
       if (bridgeState == BridgeState.SIP_CALLING ||
         bridgeState == BridgeState.SIP_RINGING
       ) {
-        tearDown("SIP answer timeout (70s)")
+        tearDown("SIP answer timeout (${sipAnswerTimeoutMs / 1000}s)")
       }
     }
   }
 
-  private fun placeInboundSipLeg(callerNumber: String?, gsmCall: Call?) {
+  private fun placeInboundSipLeg(callerNumber: String?, gsmCall: Call?, gen: Long) {
     val target = resolveOwnSimNumber(gsmCall).ifBlank { sipEngine.username }
     setState(BridgeState.SIP_CALLING, "Calling SIP $target")
     val handle = sipEngine.makeCall(targetNumber = target, callerNumber = callerNumber)
     if (handle == null) {
-      tearDown("Failed to place SIP INVITE to $target")
+      if (!tryScheduleSipRetry(gen, 0, "makeCall failed")) {
+        tearDown("Failed to place SIP INVITE to $target")
+      }
       return
     }
     activeSipCall = handle
+    // TZ §3.3: 30 s waiting for 180/183 provisional response; once EARLY arrives, 70 s answer window applies.
+    scheduleSipProvisionalTimeout(gen, handle)
   }
 
   @SuppressLint("MissingPermission")
@@ -804,14 +984,23 @@ class PjCallOrchestrator(
     null
   }
 
-  private fun mapDisconnectCauseToSip(cause: DisconnectCause?): Pair<Int, String> {
-    return when (cause?.code) {
-      DisconnectCause.BUSY -> 486 to "Busy Here"
-      DisconnectCause.REJECTED -> 603 to "Decline"
-      DisconnectCause.MISSED -> 480 to "Temporarily Unavailable"
-      DisconnectCause.ERROR -> 503 to "Service Unavailable"
-      else -> 480 to "Temporarily Unavailable"
+  private fun mapDisconnectCauseToSip(cause: DisconnectCause?): GsmDisconnectSipMapper.SipFailureStatus {
+    val kind = when (cause?.code) {
+      DisconnectCause.UNKNOWN -> GsmDisconnectKind.UNKNOWN
+      DisconnectCause.ERROR -> GsmDisconnectKind.ERROR
+      DisconnectCause.LOCAL -> GsmDisconnectKind.LOCAL
+      DisconnectCause.REMOTE -> GsmDisconnectKind.REMOTE
+      DisconnectCause.CANCELED -> GsmDisconnectKind.CANCELED
+      DisconnectCause.MISSED -> GsmDisconnectKind.MISSED
+      DisconnectCause.REJECTED -> GsmDisconnectKind.REJECTED
+      DisconnectCause.BUSY -> GsmDisconnectKind.BUSY
+      DisconnectCause.RESTRICTED -> GsmDisconnectKind.RESTRICTED
+      DisconnectCause.CONNECTION_MANAGER_NOT_SUPPORTED -> GsmDisconnectKind.CONNECTION_MANAGER_NOT_SUPPORTED
+      DisconnectCause.OTHER -> GsmDisconnectKind.OTHER
+      null -> null
+      else -> GsmDisconnectKind.OTHER
     }
+    return GsmDisconnectSipMapper.map(kind, cause?.reason)
   }
 
   private fun tearDown(reason: String) {
@@ -824,11 +1013,14 @@ class PjCallOrchestrator(
       return
     }
     callGeneration.incrementAndGet()
+    cancelGsmStateWatchdog()
+    cancelRtpWatchdog()
+    rtpMonitor.reset()
     setState(BridgeState.TEARING_DOWN, reason)
 
     pendingOutgoingSip = null
     dtmfTracker.flush()
-    GsmCallManager.dtmfRelay.cancel()
+    dtmfCancelSink()
     mediaReadiness.reset()
 
     val audio = activeAudioSession
@@ -908,8 +1100,11 @@ class PjCallOrchestrator(
     private const val TAG = "PjCallOrchestrator"
     private const val MAX_SIP_RETRIES = 2
     private const val SIP_RETRY_DELAY_MS = 1_500L
-    private const val GSM_DIAL_TIMEOUT_MS = 45_000L
+    private const val SIP_PROVISIONAL_TIMEOUT_MS = 30_000L
     private const val SIP_ANSWER_TIMEOUT_MS = 70_000L
+    private const val GSM_DIAL_TIMEOUT_MS = 45_000L
+    private const val GSM_WATCHDOG_INTERVAL_MS = 250L
+    private const val RTP_WATCHDOG_INTERVAL_MS = 2_000L
     private const val HAL_DRAIN_POLL_INTERVAL_MS = 100L
     private const val AUDIO_READY_WAIT_TIMEOUT_MS = 30_000L
     private const val STOP_TIMEOUT_MS = 3_000L

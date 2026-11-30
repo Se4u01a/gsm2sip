@@ -10,7 +10,14 @@ interface SipEngine {
     fun onRegistrationChanged(state: SipRegistrationState)
     fun onIncomingCall(invite: SipIncomingInvite)
     fun onCallProgress(handle: SipCallHandle, state: SipCallProgressState, statusCode: Int, reason: String)
-    fun onCallMediaActive(handle: SipCallHandle, callConfSlot: Int, codecName: String, clockRateHz: Int)
+    fun onCallMediaActive(
+      handle: SipCallHandle,
+      callConfSlot: Int,
+      codecName: String,
+      clockRateHz: Int,
+      onHold: Boolean = false
+    )
+
     fun onCallMediaInactive(handle: SipCallHandle)
     fun onCallEnded(info: SipCallEndInfo)
     fun onDtmfReceived(event: SipDtmfEvent)
@@ -41,8 +48,14 @@ interface SipEngine {
   fun hangup(handle: SipCallHandle, statusCode: Int = 0, reason: String = "")
 
   /**
-   * Optional compact RTP/RTCP/jitter-buffer summary for periodic call diagnostics.
-   * Must be safe to call from background diagnostics threads without deadlocking.
+   * Structured RTP/RTCP/jitter-buffer stats for the call's active audio stream.
+   * Must be safe to call from background diagnostics/watchdog threads without deadlocking.
    */
-  fun getCallStreamStatSummary(handle: SipCallHandle): String? = null
+  fun getCallStreamStats(handle: SipCallHandle): SipStreamStats? = null
+
+  /**
+   * Optional compact RTP/RTCP/jitter-buffer summary for periodic call diagnostics.
+   */
+  fun getCallStreamStatSummary(handle: SipCallHandle): String? =
+    getCallStreamStats(handle)?.formatCompact()
 }

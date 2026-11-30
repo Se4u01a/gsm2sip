@@ -6,12 +6,16 @@
 
 ## 1. Стратегия тестирования
 
-1. **Автоматические инварианты (< 1 с):** `python tools/check_invariants.py` — кодировки (UTF-8 без BOM), чистота ASCII в `.ps1`, отсутствие смешанных CRLF/LF (64 управляемых файла, включая корневые скрипты, Gradle/Kotlin-модули, `DefaultDialerHelper` и Stage 2 аудио-слой), архитектурные границы (нет импортов `org.pjsip.*` вне `app/src/pjsip/` и `app/src/testPjsip/`, нет legacy-импортов в `app/src/pjsip/`), фиксация версии PJSIP `2.18` / `bd4a7189`, отсутствие незаполненных шаблонов в `docs/`. Запускается в `.\tools\Dev.ps1 check` и `.githooks/pre-commit`.
+1. **Автоматические инварианты (< 1 с):** `python tools/check_invariants.py` — кодировки (UTF-8 без BOM), чистота ASCII в `.ps1`, отсутствие смешанных CRLF/LF (`69` управляемых файлов, включая корневые скрипты, Gradle/Kotlin-модули, `DefaultDialerHelper`, Stage 2 аудио-слой и Stage 3 доменные правила + `docs/RFC_MATRIX.md`), архитектурные границы (нет импортов `org.pjsip.*` вне `app/src/pjsip/` и `app/src/testPjsip/`, нет legacy-импортов в `app/src/pjsip/`, нет `android.*` в `sip/engine/`), фиксация версии PJSIP `2.18` / `bd4a7189`, отсутствие незаполненных шаблонов в `docs/`. Запускается в `.\tools\Dev.ps1 check` и `.githooks/pre-commit`.
 2. **Native C++ host unit-тесты (Windows MinGW g++ / Linux g++):** детерминированные тесты с `-Wall -Wextra -Werror -Wpedantic` для SPSC `FrameQueue` (тишина на пустой очереди, поколения, clock drift drop, многопоточный стресс) и `SipFilterPolicy` (403, тихий drop ACK, 405 на MESSAGE, очистка `Allow`).
 3. **Native C++ интеграционные тесты с реальным PJSIP 2.18 (Linux / Docker):** `native/build-pjsip.sh --target=linux-test` — сборка PJPROJECT 2.18 и проверка `GsmAudioPort` в PJMEDIA conference bridge, компиляционного набора кодеков, живых UDP-пакетов через `mod-gsm2sip-filter` (`403`, тихий drop `ACK`, `405` с `Allow` без `MESSAGE`, полные имена заголовков `Via`/`From`/`To`/`Call-ID`/`Content-Length` без 1-буквенных сокращений) и выгрузки модуля (`onUnload`).
 4. **Kotlin JVM & Robolectric unit-тесты (Linux / Docker / сборочный сервер):**
-   - `./gradlew testPjsipDebugUnitTest` — 66 тестов: доменная логика (`SipConfigValidatorTest`=6, `SipHeaderParserTest`=6, `RegistrationBackoffPolicyTest`=2, `DtmfTimestampTrackerTest`=3, `CallMediaReadinessTrackerTest`=2), `DefaultDialerHelperTest`=5, чистый GSM DSP / `PlaybackPacer` / `AudioHalDrainParser` (`GsmAudioDspTest`=10, `PlaybackPacerTest`=6, `AudioHalDrainParserTest`=5), `DtmfTest`=13 и Robolectric-тесты оркестратора `PjCallOrchestratorTest`=8 (включая `GSM_BRIDGE`, hold/re-INVITE, Qualcomm HAL drain);
-   - `./gradlew testLegacyDebugUnitTest` — 40 тестов обратной совместимости legacy flavor (`PcmaCodecTest`=3, `DtmfTest`=13, `DefaultDialerHelperTest`=5 и общие тесты `sip.engine`).
+   - `./gradlew testPjsipDebugUnitTest` — **89 тестов**:
+     - чистый домен `sip.engine`: `SipConfigValidatorTest`=6, `SipHeaderParserTest`=6, `RegistrationBackoffPolicyTest`=2, `DtmfTimestampTrackerTest`=6 (вкл. повторы с `IS_UPDATE`, перестановки и поздние дубли), `CallMediaReadinessTrackerTest`=3 (вкл. `onHold`), `GsmDisconnectSipMapperTest`=6, `RtpInactivityMonitorTest`=7 (вкл. hold/MOH/resume/re-INVITE reset);
+     - сервис и DTMF: `DefaultDialerHelperTest`=5, `DtmfTest`=13;
+     - чистый GSM DSP / `PlaybackPacer` / `AudioHalDrainParser`: `GsmAudioDspTest`=10, `PlaybackPacerTest`=6, `AudioHalDrainParserTest`=5;
+     - Robolectric-тесты оркестратора `PjCallOrchestratorTest`=14 (Stage 1–2: слоты/поколения, `484`/`403`/`486`, ранний отбой GSM, `GSM_BRIDGE`, hold/re-INVITE, Qualcomm HAL drain; Stage 3: маппинг причин разрыва + `STATE_DISCONNECTING`, 30 с provisional timeout + повторы + `183` early media → `200 OK`, 30 с RTP-таймаут, пауза RTP-таймаута на hold/`mediaInactive` + grace window на resume, DTMF RFC 4733 с повторами и игнором SIP INFO, GSM state watchdog);
+   - `./gradlew testLegacyDebugUnitTest` — **57 тестов** обратной совместимости legacy flavor (`PcmaCodecTest`=3, `DtmfTest`=13, `DefaultDialerHelperTest`=5 и все общие тесты `sip.engine`).
 5. **Верификация артефакта APK:** проверка `android:extractNativeLibs=false` (`aapt2`), 4 KB выравнивания (`zipalign -c -v 4`) и отсутствия legacy SIP/RTP классов в DEX `pjsip`-сборки (`dexdump`).
 6. **Ручные / полевые проверки на Xiaomi Poco X3 NFC + FreeSWITCH 1.10.12:** фиксируются в `docs/STATUS.md` только после фактического прогона на устройстве.
 
@@ -55,6 +59,8 @@
 ./gradlew assemblePjsipDebug assembleLegacyDebug --no-daemon
 ```
 
+> **Совет для Docker-прогонов с Robolectric:** монтируйте постоянные тома `-v gsm2sip-gradle-cache:/root/.gradle -v gsm2sip-m2-cache:/root/.m2`, чтобы Robolectric не скачивал `android-all-instrumented` с Maven Central при каждом запуске (и не упирался в `HTTP 429`).
+
 ---
 
 ## 3. Окружение, переменные и фикстуры
@@ -84,3 +90,7 @@
 | `FIELD-2.2` | 2 | Телеметрия раз в 10 с и контроль темпа `PlaybackPacer` | В `logcat` и UI-статистике каждые 10 с присутствуют `AUDIO: ... trk(HEAD unp=...f/...ms ... pw=... err=0 to=0) \| ul(...) dl(...) \| rtp(...)`; `unplayedMs` стабильно ~20–60 мс без роста | План §2.1–2.2 |
 | `FIELD-2.3` | 2 | Два последовательных звонка подряд на Poco X3 NFC (пауза < 2 с) | Второй звонок (как входящий GSM, так и исходящий SIP → GSM с `180 Ringing`) ждёт `Audio HAL TELEPHONY_TX ready` и проходит со звуком без залипания | План §2.2 |
 | `FIELD-2.4` | 2 | 30-минутный непрерывный разговор + замер задержки SIP → GSM | Нет нарастания задержки, нет срыва звука и утечек; медианная задержка SIP → GSM сравнима с эталоном или лучше | ТЗ §4, План §2.2 |
+| `FIELD-3.1` | 3 | Отмена/отбой до ответа и причины GSM (занят, отклонён, несуществующий номер, `CANCEL` от FreeSWITCH, второй одновременный вызов `486`) | FreeSWITCH получает точные SIP-коды `486`/`603`/`404`/`480`/`487`, `STATE_DISCONNECTING` рвёт плечо мгновенно, второй вызов получает `486` без помех активному | ТЗ §3.1, `docs/RFC_MATRIX.md` |
+| `FIELD-3.2` | 3 | `183 Session Progress` (early media) → `200 OK`, hold/resume с MOH, `re-INVITE`/`UPDATE` смена кодека (PCMA ↔ G.722), Session Timers (`Session-Expires`) | `183` → `200 OK` переходит в `BRIDGED` со звуком; на hold идёт MOH без разрыва; `re-INVITE`/`UPDATE` отвечают `200 OK` с одним `m=audio` (без `m=text`) и без перезапуска `GsmAudioEngine`; таймер сессии продлевается | ТЗ §3.2, `docs/RFC_MATRIX.md` |
+| `FIELD-3.3` | 3 | DTMF RFC 4733 в реальный IVR (включая подряд одинаковые цифры `555`) и 30 с RTP-таймаут (активный звонок vs hold) | Все цифры IVR распознаны без дублей и потерь; обрыв RTP на активном звонке разрывает вызов через ~30 с; 2+ мин на hold без RTP **не** разрывают вызов | ТЗ §3.2, §3.4, `docs/RFC_MATRIX.md` |
+| `FIELD-3.4` | 3 | Обрыв Wi-Fi на 10–30 с с возвратом того же IP и перезапуск FreeSWITCH | После возврата Wi-Fi с тем же IP транспорты PJSIP пересоздаются и `REGISTER` восстанавливается немедленно; звонки проходят в обе стороны | ТЗ §3.4, §4.4, `docs/RFC_MATRIX.md` |

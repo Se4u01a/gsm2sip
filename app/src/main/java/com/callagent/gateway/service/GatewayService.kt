@@ -62,6 +62,7 @@ class GatewayService : Service() {
     private var cfgUser = ""
     private var cfgPass = ""
     private var currentLocalIp = ""
+    @Volatile private var networkWasLost = false
 
     // ── Call tracking ───────────────────────────────────
     private var onlineSince = 0L
@@ -189,6 +190,11 @@ class GatewayService : Service() {
                     return
                 }
                 logTransportIfChanged()
+                val activeOnline = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+                    ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                if (!activeOnline || getLocalIp() == "0.0.0.0") {
+                    networkWasLost = true
+                }
                 // Don't reconnect on the strength of onLost alone.  This
                 // fires whenever any network goes away — cellular settling
                 // after boot, mobile data dropping while WiFi carries the
@@ -270,15 +276,20 @@ class GatewayService : Service() {
         val newIp = getLocalIp()
         if (newIp == "0.0.0.0") return
         val ipChanged = newIp != currentLocalIp
+        val recoveredFromOutage = networkAvailable && networkWasLost
+        if (recoveredFromOutage) {
+            networkWasLost = false
+        }
         val notRegistered = rt?.isRegistered != true
-        if (ipChanged) {
+        if (ipChanged || recoveredFromOutage) {
             val prevIp = currentLocalIp
             currentLocalIp = newIp
+            val cause = if (ipChanged) "IP changed $prevIp → $newIp" else "network recovered on $newIp"
             if (rt != null) {
-                broadcastLog("NET: IP changed $prevIp → $newIp, notifying SIP runtime")
+                broadcastLog("NET: $cause, notifying SIP runtime")
                 rt.handleNetworkIpChanged(newIp)
             } else {
-                broadcastLog("NET: IP changed $prevIp → $newIp, reconnecting")
+                broadcastLog("NET: $cause, reconnecting")
                 reconnect()
             }
         } else if (notRegistered) {
@@ -1205,6 +1216,7 @@ class GatewayService : Service() {
             as ConnectivityManager).activeNetwork
         val localIp = getLocalIp()
         currentLocalIp = localIp
+        networkWasLost = false
         broadcastLog("Local IP: $localIp")
 
         if (stopped) return

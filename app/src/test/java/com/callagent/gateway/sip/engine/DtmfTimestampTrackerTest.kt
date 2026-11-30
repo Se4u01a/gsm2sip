@@ -62,6 +62,57 @@ class DtmfTimestampTrackerTest {
   }
 
   @Test
+  fun ignoresReorderedNonEndPacketArrivingAfterEndPacket() {
+    val events = mutableListOf<String>()
+    val tracker = DtmfTimestampTracker(
+      onBegin = { events += "B:$it" },
+      onEnd = { events += "E:$it" }
+    )
+
+    // Reordering: END packet arrives before an earlier duration packet of the same press.
+    // PJSIP emits the out-of-order shorter-duration packet with isUpdate=false!
+    tracker.onEvent(ev('7', ts = 3000L, isUpdate = false, isEnd = true))
+    tracker.onEvent(ev('7', ts = 3000L, isUpdate = false, isEnd = false))
+    tracker.onEvent(ev('7', ts = 3000L, isUpdate = true, isEnd = true))
+
+    assertEquals(listOf("B:7", "E:7"), events)
+  }
+
+  @Test
+  fun ignoresLateReorderedPacketOfPreviousDigitAfterNextDigitStarted() {
+    val events = mutableListOf<String>()
+    val tracker = DtmfTimestampTracker(
+      onBegin = { events += "B:$it" },
+      onEnd = { events += "E:$it" }
+    )
+
+    tracker.onEvent(ev('2', ts = 4000L, isEnd = false))
+    tracker.onEvent(ev('2', ts = 4000L, isEnd = true))
+    tracker.onEvent(ev('3', ts = 4500L, isEnd = false))
+    // Late duplicate from digit '2' arrives while '3' is held — must NOT kill '3' or replay '2'!
+    tracker.onEvent(ev('2', ts = 4000L, isEnd = true))
+    tracker.onEvent(ev('3', ts = 4500L, isEnd = true))
+
+    assertEquals(listOf("B:2", "E:2", "B:3", "E:3"), events)
+  }
+
+  @Test
+  fun handlesThreeConsecutiveIdenticalDigitsUnderLossAndUpdateFlags() {
+    val events = mutableListOf<String>()
+    val tracker = DtmfTimestampTracker(
+      onBegin = { events += "B:$it" },
+      onEnd = { events += "E:$it" }
+    )
+
+    tracker.onEvent(ev('5', ts = 1000L, isUpdate = false, isEnd = true))
+    tracker.onEvent(ev('5', ts = 1300L, isUpdate = true, isEnd = false))
+    tracker.onEvent(ev('5', ts = 1300L, isUpdate = true, isEnd = true))
+    tracker.onEvent(ev('5', ts = 1600L, isUpdate = true, isEnd = true))
+
+    assertEquals(listOf("B:5", "E:5", "B:5", "E:5", "B:5", "E:5"), events)
+  }
+
+  @Test
   fun flushReleasesHeldDigitOnCallTeardown() {
     val events = mutableListOf<String>()
     val tracker = DtmfTimestampTracker(

@@ -155,11 +155,30 @@
 
 ---
 
-## Этап 3 — Все сценарии звонков, DTMF, re-INVITE/UPDATE, RTP-таймаут, SMS БД (`planned`)
+## Этап 3 — Все сценарии звонков, DTMF, re-INVITE/UPDATE, RTP-таймаут, RFC-матрица
 
-### 3.1. Полные сценарии вызовов, RFC-матрица, DTMF RFC 4733, hold/re-INVITE/UPDATE, восстановление после сбоев
-- **Статус:** `TODO`
-- **Зависимости:** приёмка Этапа 2
+### 3.1. Полные сценарии вызовов, RFC-матрица, DTMF RFC 4733, hold/re-INVITE/UPDATE, RTP-таймаут и восстановление сети
+- **Статус:** `DONE`
+- **Зависимости:** Этап 2 (`2.1`–`2.4`)
+- **Цель:** закрыть все сигнальные, медийные и сетевые сценарии ТЗ §3–4 на новом PJSIP 2.18 стеке без изменения legacy SIP/RTP:
+  - точный маппинг причин разрыва GSM в SIP-коды (`486`, `603`, `404`, `484`, `403`, `480`, `503`, `487`), немедленный разрыв по `Call.STATE_DISCONNECTING` и 250 мс GSM state watchdog;
+  - 30 с таймаут ожидания предварительного ответа (`180`/`183`) с автоповторами на GSM → SIP и 70 с таймаут ответа, корректный переход `183 Session Progress` (early media) → `200 OK` → `BRIDGED`;
+  - явные RFC 4028 Session Timers (`OPTIONAL`, `Min-SE: 90`, `Session-Expires: 1800`), RFC 3264 hold и перехват `onCallRxOffer` / `onCallRxReinvite` / `onCallTxOffer` для строгого аудио-SDP (`audioCount=1, videoCount=0, textCount=0` без утечки `m=text` из `pjsua_call_setting_default`);
+  - hold-aware 30 с таймаут отсутствия входящего RTP (не срабатывает на hold / при `mediaInactive` / при MOH и обновляет окно при возобновлении или пересоздании потока);
+  - расширенная проверка DTMF RFC 4733 (потери пакетов, перестановки END/non-END, подряд одинаковые цифры при `IS_UPDATE`, игнорирование SIP INFO);
+  - немедленное восстановление PJSIP транспортов и `REGISTER` после обрыва Wi-Fi даже при возврате того же самого IP (`networkWasLost`);
+  - единая матрица соответствия RFC (`docs/RFC_MATRIX.md`).
+- **Изменения:**
+  - Чистый домен (`app/src/main/java/com/callagent/gateway/sip/engine/`): `GsmDisconnectSipMapper.kt`, `RtpInactivityMonitor.kt`, `SipStreamStats` в `SipModels.kt`, `SipEngine.getCallStreamStats()` + флаг `onHold` в `SipEngine.Listener.onCallMediaActive`, поддержка `mediaOnHold` в `CallMediaReadinessTracker.kt`.
+  - PJSIP адаптер (`app/src/pjsip/`): `PjSipEngine.kt` (RFC 4028 Session Timers, `PJSUA_CALL_HOLD_TYPE_RFC3264`, `onCallRxOffer`/`onCallRxReinvite`/`onCallTxOffer` audio-only guard, различение `PJSUA_CALL_MEDIA_ACTIVE` vs `PJSUA_CALL_MEDIA_REMOTE_HOLD`, `getCallStreamStats()` с `stat.delete()`), `PjCallOrchestrator.kt` (`GsmDisconnectSipMapper`, `STATE_DISCONNECTING` + 250 мс GSM watchdog, 30 с no-provisional / 70 с answer таймеры, hold-aware 30 с RTP inactivity watchdog, защита `onDtmfReceived`).
+  - Сетевой слой (`GatewayService.kt`): флаг `networkWasLost` в `ConnectivityManager.NetworkCallback` для немедленного `handleNetworkIpChanged(newIp)` при возврате Wi-Fi с тем же IP.
+  - Автотесты: `GsmDisconnectSipMapperTest.kt` (6), `RtpInactivityMonitorTest.kt` (7), расширенные `DtmfTimestampTrackerTest.kt` (6), `CallMediaReadinessTrackerTest.kt` (3), `PjCallOrchestratorTest.kt` (14, +6 Robolectric-тестов Stage 3).
+  - Документация: создана `docs/RFC_MATRIX.md`, обновлены `docs/PLAN.md`, `docs/STATUS.md`, `docs/ARCHITECTURE.md`, `docs/TESTING.md`, `docs/JOURNAL.md`, `README.md`.
+- **Критерии приёмки:**
+  - `.\tools\Dev.ps1 check` — PASS (`69` файлов, `2/2` host C++ теста);
+  - Docker Linux `ctest` — PASS (`3/3`);
+  - Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon` — PASS (`89/89` pjsip + `57/57` legacy, 0 предупреждений в новом/изменённом коде Stage 3);
+  - legacy SIP/RTP исходники не изменены; `docs/RFC_MATRIX.md` отражает фактическое поведение кода и PJSIP 2.18.
 
 ---
 

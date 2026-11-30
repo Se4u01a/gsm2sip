@@ -71,6 +71,18 @@ data class SipCallEndInfo(
   val reason: String
 )
 
+data class SipStreamStats(
+  val rxPackets: Long,
+  val txPackets: Long,
+  val rxLoss: Long,
+  val jitterMeanMs: Int,
+  val jbSizeFrames: Int,
+  val jbAvgDelayMs: Int
+) {
+  fun formatCompact(): String =
+    "rtp(rx=$rxPackets tx=$txPackets loss=$rxLoss jit=${jitterMeanMs}ms jb=${jbSizeFrames}f/${jbAvgDelayMs}ms)"
+}
+
 enum class SipCallProgressState {
   CALLING,
   EARLY,

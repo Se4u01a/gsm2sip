@@ -12,6 +12,7 @@ import com.callagent.gateway.sip.engine.SipEngine
 import com.callagent.gateway.sip.engine.SipHeaderParser
 import com.callagent.gateway.sip.engine.SipIncomingInvite
 import com.callagent.gateway.sip.engine.SipRegistrationState
+import com.callagent.gateway.sip.engine.SipStreamStats
 import com.callagent.gateway.sip.engine.Stage1AudioMode
 import org.pjsip.pjsua2.Account
 import org.pjsip.pjsua2.AccountConfig
@@ -27,8 +28,11 @@ import org.pjsip.pjsua2.LogEntry
 import org.pjsip.pjsua2.LogWriter
 import org.pjsip.pjsua2.OnCallMediaStateParam
 import org.pjsip.pjsua2.OnCallReplaceRequestParam
+import org.pjsip.pjsua2.OnCallRxOfferParam
+import org.pjsip.pjsua2.OnCallRxReinviteParam
 import org.pjsip.pjsua2.OnCallStateParam
 import org.pjsip.pjsua2.OnCallTransferRequestParam
+import org.pjsip.pjsua2.OnCallTxOfferParam
 import org.pjsip.pjsua2.OnDtmfEventParam
 import org.pjsip.pjsua2.OnIncomingCallParam
 import org.pjsip.pjsua2.OnRegStateParam
@@ -44,8 +48,11 @@ import org.pjsip.pjsua2.pjmedia_type
 import org.pjsip.pjsua2.pjsip_inv_state
 import org.pjsip.pjsua2.pjsip_status_code
 import org.pjsip.pjsua2.pjsip_transport_type_e
+import org.pjsip.pjsua2.pjsua_100rel_use
+import org.pjsip.pjsua2.pjsua_call_hold_type
 import org.pjsip.pjsua2.pjsua_call_media_status
 import org.pjsip.pjsua2.pjsua_dtmf_method
+import org.pjsip.pjsua2.pjsua_sip_timer_use
 import org.pjsip.pjsua2.pjsua_stun_use
 import java.net.InetAddress
 import java.util.concurrent.Callable
@@ -370,9 +377,9 @@ class PjSipEngine : SipEngine {
     }
   }
 
-  override fun getCallStreamStatSummary(handle: SipCallHandle): String? {
+  override fun getCallStreamStats(handle: SipCallHandle): SipStreamStats? {
     if (!started.get() || stopping.get()) return null
-    val future = submitOnControl(Callable<String?> {
+    val future = submitOnControl(Callable<SipStreamStats?> {
       ensureThreadRegistered()
       val call = activeCalls[handle.callId] ?: return@Callable null
       if (call.generation != handle.generation) return@Callable null
@@ -383,13 +390,14 @@ class PjSipEngine : SipEngine {
         val rx = stat.rtcp?.rxStat
         val tx = stat.rtcp?.txStat
         val jb = stat.jbuf
-        val rxPkt = rx?.pkt ?: 0L
-        val txPkt = tx?.pkt ?: 0L
-        val rxLoss = rx?.loss ?: 0L
-        val jitMs = (rx?.jitterUsec?.mean ?: 0) / 1000
-        val jbSize = jb?.size ?: 0L
-        val jbAvgMs = jb?.avgDelayMsec ?: 0L
-        "rtp(rx=${rxPkt} tx=${txPkt} loss=${rxLoss} jit=${jitMs}ms jb=${jbSize}f/${jbAvgMs}ms)"
+        SipStreamStats(
+          rxPackets = rx?.pkt ?: 0L,
+          txPackets = tx?.pkt ?: 0L,
+          rxLoss = rx?.loss ?: 0L,
+          jitterMeanMs = (rx?.jitterUsec?.mean ?: 0) / 1000,
+          jbSizeFrames = (jb?.size ?: 0L).toInt(),
+          jbAvgDelayMs = (jb?.avgDelayMsec ?: 0L).toInt()
+        )
       } finally {
         try {
           stat.delete()
@@ -586,6 +594,13 @@ class PjSipEngine : SipEngine {
     accCfg.natConfig.udpKaIntervalSec = 0L
     accCfg.natConfig.sipStunUse = pjsua_stun_use.PJSUA_STUN_USE_DISABLED
     accCfg.natConfig.mediaStunUse = pjsua_stun_use.PJSUA_STUN_USE_DISABLED
+
+    // RFC 4028 Session Timers + RFC 3264 hold semantics (explicit to prevent silent drift).
+    accCfg.callConfig.holdType = pjsua_call_hold_type.PJSUA_CALL_HOLD_TYPE_RFC3264
+    accCfg.callConfig.prackUse = pjsua_100rel_use.PJSUA_100REL_NOT_USED
+    accCfg.callConfig.timerUse = pjsua_sip_timer_use.PJSUA_SIP_TIMER_OPTIONAL
+    accCfg.callConfig.timerMinSESec = SESSION_TIMER_MIN_SE_SEC
+    accCfg.callConfig.timerSessExpiresSec = SESSION_TIMER_EXPIRES_SEC
 
     accCfg.mediaConfig.srtpUse = pjmedia_srtp_use.PJMEDIA_SRTP_DISABLED
     accCfg.mediaConfig.transportConfig.port = cfg.rtpPortStart.toLong()
@@ -852,9 +867,8 @@ class PjSipEngine : SipEngine {
         val cmi = mediaVec[i]
         if (cmi.type != pjmedia_type.PJMEDIA_TYPE_AUDIO) continue
 
-        if (cmi.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE ||
-          cmi.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_REMOTE_HOLD
-        ) {
+        val isRemoteHold = cmi.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_REMOTE_HOLD
+        if (cmi.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE || isRemoteHold) {
           try {
             val am = getAudioMedia(i)
             val slot = am.portId
@@ -864,8 +878,9 @@ class PjSipEngine : SipEngine {
 
             val reportedRate = connectCallAudio(am, slot, i, clockRate)
             activeAudioFound = true
-            emitLog("Media ACTIVE callId=$id slot=$slot codec=$codecName/${clockRate}Hz portRate=${reportedRate}Hz")
-            listener?.onCallMediaActive(handle, slot, codecName, reportedRate)
+            val stateLabel = if (isRemoteHold) "REMOTE_HOLD" else "ACTIVE"
+            emitLog("Media $stateLabel callId=$id slot=$slot codec=$codecName/${clockRate}Hz portRate=${reportedRate}Hz")
+            listener?.onCallMediaActive(handle, slot, codecName, reportedRate, onHold = isRemoteHold)
             break
           } catch (e: Exception) {
             Log.w(TAG, "Failed connecting audio media idx=$i: ${e.message}")
@@ -913,6 +928,34 @@ class PjSipEngine : SipEngine {
       emitLog("Declining incoming Replaces request with 603 Decline")
       prm.statusCode = pjsip_status_code.PJSIP_SC_DECLINE
       prm.reason = "Decline"
+    }
+
+    override fun onCallRxOffer(prm: OnCallRxOfferParam) {
+      // Enforce audio-only SDP (no m=video, no m=text) on incoming re-INVITE / UPDATE offers;
+      // PJSUA's pjsua_call_setting_default() otherwise defaults txt_cnt = 1.
+      prm.opt?.let { opt ->
+        opt.audioCount = 1L
+        opt.videoCount = 0L
+        opt.textCount = 0L
+      }
+      emitLog("Incoming SDP offer (re-INVITE/UPDATE) callId=$boundCallId -> audio=1 video=0 text=0")
+    }
+
+    override fun onCallRxReinvite(prm: OnCallRxReinviteParam) {
+      prm.opt?.let { opt ->
+        opt.audioCount = 1L
+        opt.videoCount = 0L
+        opt.textCount = 0L
+      }
+      emitLog("Incoming re-INVITE callId=$boundCallId -> audio=1 video=0 text=0")
+    }
+
+    override fun onCallTxOffer(prm: OnCallTxOfferParam) {
+      prm.opt?.let { opt ->
+        opt.audioCount = 1L
+        opt.videoCount = 0L
+        opt.textCount = 0L
+      }
     }
 
     private fun connectCallAudio(am: AudioMedia, slot: Int, mediaIdx: Int, clockRateHz: Int): Int {
@@ -1041,6 +1084,8 @@ class PjSipEngine : SipEngine {
     private const val OP_TIMEOUT_MS = 5_000L
     private const val STAT_TIMEOUT_MS = 250L
     private const val IP_CHANGE_DEBOUNCE_MS = 1_500L
+    private const val SESSION_TIMER_MIN_SE_SEC = 90L
+    private const val SESSION_TIMER_EXPIRES_SEC = 1800L
 
     // From PJPROJECT 2.18 pjmedia/include/pjmedia/stream.h (not re-exported in SWIG symbols.i).
     private const val PJMEDIA_STREAM_DTMF_IS_UPDATE: Long = 1L shl 0

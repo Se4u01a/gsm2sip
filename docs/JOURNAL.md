@@ -175,3 +175,34 @@
 - Docker `cmake --build native/build-linux -j && ctest --test-dir native/build-linux --output-on-failure -V` — PASS (`3/3` в `1.63 s`: `frame_queue`, `sip_filter_policy`, `pjsip_integration`).
 - Docker `./native/build-pjsip.sh --target=android` — PASS (`libpjsua2.so` 7.1M, `libc++_shared.so` 1.8M, экспорты `nm -D` OK).
 - Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon` — PASS (`BUILD SUCCESSFUL`).
+---
+
+## 2026-12-01 — Этап 3.1: полные сценарии вызовов, RFC-матрица, DTMF RFC 4733, hold/re-INVITE/UPDATE, RTP-таймаут и восстановление Wi-Fi
+
+### Контекст и сверка с исходниками PJSIP 2.18
+Перед реализацией проверены фактические контракты PJPROJECT 2.18 (`native/.deps/pjproject`):
+- `pjsip/src/pjsua-lib/pjsua_call.c:737`: `pjsua_call_setting_default()` устанавливает `opt->txt_cnt = 1`. Без явного перехвата `onCallRxOffer` / `onCallRxReinvite` / `onCallTxOffer` входящий `re-INVITE` или `UPDATE` мог вернуть в SDP линию `m=text`.
+- `pjsip/src/pjsua-lib/pjsua_media.c:4497-4516`: удалённое удержание (`a=sendonly` / `a=inactive`) даёт `PJSUA_CALL_MEDIA_REMOTE_HOLD`; сохранение подключения `GsmAudioPort` в этом состоянии пропускает MOH в GSM-плечо, а признак `onHold = true` ставит RTP-таймаут на паузу.
+- `pjmedia/src/pjmedia/stream.c:1538-1566`: детектор DTMF в PJSIP сравнивает `event == last_dtmf && duration >= last_dtmf_dur` без учёта RTP timestamp, поэтому подряд идущие одинаковые цифры могут приходить с `IS_UPDATE`; наш `DtmfTimestampTracker` опирается строго на `timestampMs` и корректно различает повторы.
+- `pjmedia/src/pjmedia/rtcp.c:360`: `sess->stat.rx.pkt++` инкрементируется на каждом входящем RTP-пакете, что делает `stat.rtcp.rxStat.pkt` точным источником для 30-секундного контроля активности RTP.
+
+### Что сделано
+- **Чистый домен (`app/src/main/java/com/callagent/gateway/sip/engine/`):**
+  - Созданы `GsmDisconnectSipMapper.kt` (паритет с legacy `CallOrchestrator.sipStatusFor`: `486`/`603`/`404`/`484`/`403`/`480`/`503`/`487`) и `RtpInactivityMonitor.kt` (hold-aware 30 с автомат контроля RTP).
+  - Добавлен `SipStreamStats` в `SipModels.kt`, метод `SipEngine.getCallStreamStats(handle)` и параметр `onHold: Boolean = false` в `SipEngine.Listener.onCallMediaActive` + `CallMediaReadinessTracker`.
+- **PJSIP адаптер (`app/src/pjsip/`):**
+  - В `PjSipEngine.kt` явно настроены RFC 4028 Session Timers (`PJSUA_SIP_TIMER_OPTIONAL`, `Min-SE: 90`, `Session-Expires: 1800`) и `PJSUA_CALL_HOLD_TYPE_RFC3264`; переопределены `onCallRxOffer`, `onCallRxReinvite`, `onCallTxOffer` (`audioCount=1, videoCount=0, textCount=0`); реализовано различение `ACTIVE` vs `REMOTE_HOLD` и `getCallStreamStats()` с явным `stat.delete()`.
+  - В `PjCallOrchestrator.kt` подключены `GsmDisconnectSipMapper`, немедленный разрыв по `Call.STATE_DISCONNECTING`, 250 мс GSM state watchdog, 30 с таймаут ожидания `180`/`183` с повторами и 70 с таймаут ответа на GSM → SIP (включая `183` early media → `200 OK` → `BRIDGED`), hold-aware 30 с RTP inactivity watchdog и защита `onDtmfReceived`.
+- **Восстановление сети (`GatewayService.kt`):** добавлен флаг `networkWasLost`, чтобы после обрыва Wi-Fi и возврата с тем же IP немедленно вызывался `handleNetworkIpChanged(newIp)` (пересоздание транспортов и перерегистрация).
+- **Документация и тесты:** создана `docs/RFC_MATRIX.md`, добавлены `GsmDisconnectSipMapperTest` (6), `RtpInactivityMonitorTest` (7), расширены `DtmfTimestampTrackerTest` (6), `CallMediaReadinessTrackerTest` (3) и `PjCallOrchestratorTest` (14, +6 Robolectric-тестов Stage 3).
+
+### Пойманные и исправленные дефекты при верификации
+- `RtpInactivityMonitorTest.holdPausesTimeoutIndefinitelyAndResumeGrantsFreshWindow` выявил реальный баг: сброс `lastRxPackets = -1L` при `setHold(false)` в сочетании с `if (rxPackets > 0L) lastActivityMs = nowMs` приводил к тому, что старый кумулятивный счётчик пакетов до удержания ошибочно продлевал окно после возобновления. Исправлено: `lastRxPackets` сохраняется через hold/resume, обновляется во время hold (чтобы MOH-пакеты не маскировали обрыв после resume), а первая базовая выборка не сдвигает `lastActivityMs`; добавлен 7-й регрессионный тест `mohPacketsDuringHoldDoNotResetPostResumeTimeout`.
+- В `PjCallOrchestratorTest.gsmDisconnectReasonMapsToSpecificSipStatusesAndDisconnectingTearsDownImmediately` устранена гонка тестового `AtomicReference` на асинхронном `pj-bridge` (переход на `ConcurrentLinkedQueue`).
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`INVARIANTS OK (69 files checked)`, host CTest `2/2`).
+- Docker `ctest --test-dir native/build-linux --output-on-failure` — PASS (`3/3` в `1.64 s`: `frame_queue`, `sip_filter_policy`, `pjsip_integration`).
+- Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon` — PASS (`BUILD SUCCESSFUL`, 0 предупреждений в новом/изменённом коде Stage 3):
+  - `testPjsipDebugUnitTest`: **89/89**;
+  - `testLegacyDebugUnitTest`: **57/57**.

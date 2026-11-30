@@ -12,14 +12,15 @@ Bridges Android phone to any SIP server as GSM Gateway
 |--------|-----------------|----------|
 | <img src="screen1.png" width="300"> | <img src="screen2.png" width="300"> | <img src="screen3.png" width="300"> |
 
-## PJSIP 2.18 Migration (Stages 1 & 2 Complete — GSM↔SIP Audio Bridge Ready)
+## PJSIP 2.18 Migration (Stages 1–3 Complete — Audio Bridge, Full Scenarios & RFC Matrix Ready)
 
-Stages 1 and 2 of migrating the SIP/RTP stack to **PJSIP 2.18** (`bd4a7189`) are implemented while keeping the legacy stack untouched for rollback via Gradle product flavors (`pjsip` vs `legacy` — only one SIP stack per APK):
+Stages 1, 2, and 3 of migrating the SIP/RTP stack to **PJSIP 2.18** (`bd4a7189`) are implemented while keeping the legacy stack untouched for rollback via Gradle product flavors (`pjsip` vs `legacy` — only one SIP stack per APK):
 
 - **Default `pjsip` audio mode:** full bidirectional GSM↔SIP audio (`GsmAudioEngine` + `PlaybackPacer` ↔ PJSIP `GsmAudioPort` 8/16 kHz, Qualcomm HAL drain wait, 10-second telemetry). Diagnostic Stage 1 modes (`tone`, `loopback`, `silence`) remain selectable via `stage1_audio_mode` preference.
+- **Stage 3 call scenarios & resilience:** RFC 3261 disconnect-cause mapping (`486`/`603`/`404`/`484`/`403`/`480`/`503`/`487`), `STATE_DISCONNECTING` + 250 ms GSM watchdog, 30 s no-provisional / 70 s answer timeouts with `183` early media, RFC 4028 Session Timers, audio-only `re-INVITE`/`UPDATE` guard (no `m=text`), hold-aware 30 s RTP inactivity watchdog, RFC 4733 DTMF deduplication, and Wi-Fi same-IP recovery.
 
 - **Подробная инструкция по сборке под телефон и установке через Magisk:** см. раздел [Build](#build).
-- **Project docs:** see `docs/STATUS.md`, `docs/PLAN.md`, `docs/ARCHITECTURE.md`, `docs/TESTING.md`, and `docs/JOURNAL.md`.
+- **Project docs:** see `docs/STATUS.md`, `docs/PLAN.md`, `docs/ARCHITECTURE.md`, `docs/RFC_MATRIX.md`, `docs/TESTING.md`, and `docs/JOURNAL.md`.
 - **Local Windows checks (invariants + native C++ host tests):** `.\tools\Dev.ps1 check`
 - **Linux / Docker build & tests (`native/Dockerfile`):**
   - `./native/build-pjsip.sh --target=linux-test`

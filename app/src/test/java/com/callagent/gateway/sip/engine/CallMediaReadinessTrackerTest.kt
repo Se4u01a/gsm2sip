@@ -14,6 +14,7 @@ class CallMediaReadinessTrackerTest {
     // 183 Session Progress delivers active media before call is confirmed.
     val at183 = tracker.onMediaActive(slot = 3, codec = "PCMA", clockRate = 8000)
     assertTrue(at183.mediaActive)
+    assertFalse(at183.mediaOnHold)
     assertFalse(at183.callConfirmed)
     assertFalse(at183.isReadyForBridge)
 
@@ -35,14 +36,30 @@ class CallMediaReadinessTrackerTest {
     tracker.onCallConfirmed()
     tracker.onMediaActive(slot = 4, codec = "G722", clockRate = 16000)
     assertTrue(tracker.snapshot().isReadyForBridge)
+    assertFalse(tracker.snapshot().mediaOnHold)
 
     val onHold = tracker.onMediaInactive()
     assertFalse(onHold.isReadyForBridge)
+    assertTrue(onHold.mediaOnHold)
     assertEquals(-1, onHold.confSlot)
 
     val onResume = tracker.onMediaActive(slot = 5, codec = "PCMU", clockRate = 8000)
     assertTrue(onResume.isReadyForBridge)
+    assertFalse(onResume.mediaOnHold)
     assertEquals(5, onResume.confSlot)
     assertEquals("PCMU", onResume.codecName)
+  }
+
+  @Test
+  fun tracksRemoteHoldSeparatelyFromActiveMedia() {
+    val tracker = CallMediaReadinessTracker()
+    tracker.onCallConfirmed()
+    val remoteHold = tracker.onMediaActive(slot = 2, codec = "PCMA", clockRate = 8000, onHold = true)
+    assertTrue(remoteHold.mediaActive)
+    assertTrue(remoteHold.mediaOnHold)
+
+    val resumed = tracker.onMediaActive(slot = 2, codec = "PCMA", clockRate = 8000, onHold = false)
+    assertTrue(resumed.mediaActive)
+    assertFalse(resumed.mediaOnHold)
   }
 }

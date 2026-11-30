@@ -1,8 +1,8 @@
 package com.callagent.gateway.sip.engine
 
 /**
- * Tracks SIP dialog confirmation (200 OK) and media readiness (onCallMediaState ACTIVE)
- * independently for a call.
+ * Tracks SIP dialog confirmation (200 OK), media readiness (onCallMediaState ACTIVE),
+ * hold status, and GSM leg readiness independently for a call.
  *
  * Why this exists (per PJSIP migration plan):
  * When a SIP peer sends 183 Session Progress with early media followed by 200 OK without
@@ -16,6 +16,7 @@ class CallMediaReadinessTracker {
   data class Snapshot(
     val callConfirmed: Boolean,
     val mediaActive: Boolean,
+    val mediaOnHold: Boolean,
     val gsmActive: Boolean,
     val confSlot: Int,
     val codecName: String,
@@ -30,6 +31,7 @@ class CallMediaReadinessTracker {
 
   private var callConfirmed: Boolean = false
   private var mediaActive: Boolean = false
+  private var mediaOnHold: Boolean = false
   private var gsmActive: Boolean = false
   private var confSlot: Int = -1
   private var codecName: String = ""
@@ -39,6 +41,7 @@ class CallMediaReadinessTracker {
   fun reset() {
     callConfirmed = false
     mediaActive = false
+    mediaOnHold = false
     gsmActive = false
     confSlot = -1
     codecName = ""
@@ -52,8 +55,9 @@ class CallMediaReadinessTracker {
   }
 
   @Synchronized
-  fun onMediaActive(slot: Int, codec: String, clockRate: Int): Snapshot {
+  fun onMediaActive(slot: Int, codec: String, clockRate: Int, onHold: Boolean = false): Snapshot {
     mediaActive = true
+    mediaOnHold = onHold
     confSlot = slot
     codecName = codec
     clockRateHz = clockRate
@@ -63,6 +67,7 @@ class CallMediaReadinessTracker {
   @Synchronized
   fun onMediaInactive(): Snapshot {
     mediaActive = false
+    mediaOnHold = true
     confSlot = -1
     return snapshotLocked()
   }
@@ -79,6 +84,7 @@ class CallMediaReadinessTracker {
   private fun snapshotLocked(): Snapshot = Snapshot(
     callConfirmed = callConfirmed,
     mediaActive = mediaActive,
+    mediaOnHold = mediaOnHold,
     gsmActive = gsmActive,
     confSlot = confSlot,
     codecName = codecName,
