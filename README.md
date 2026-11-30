@@ -12,10 +12,11 @@ Bridges Android phone to any SIP server as GSM Gateway
 |--------|-----------------|----------|
 | <img src="screen1.png" width="300"> | <img src="screen2.png" width="300"> | <img src="screen3.png" width="300"> |
 
-## PJSIP 2.18 Migration (Branch `pjsip-migration`, Stage 1 Complete)
+## PJSIP 2.18 Migration (Stage 1 + Review R1 Complete, `v1.5.0-pjsip.1`)
 
-This branch implements Stage 1 of migrating the SIP/RTP stack to **PJSIP 2.18** (`bd4a7189`) while keeping the legacy stack untouched for rollback via Gradle product flavors (`pjsip` vs `legacy` — only one SIP stack per APK):
+Stage 1 of migrating the SIP/RTP stack to **PJSIP 2.18** (`bd4a7189`) is implemented while keeping the legacy stack untouched for rollback via Gradle product flavors (`pjsip` vs `legacy` — only one SIP stack per APK):
 
+- **Подробная инструкция по сборке под телефон и установке через Magisk:** см. раздел [Build](#build).
 - **Project docs:** see `docs/STATUS.md`, `docs/PLAN.md`, `docs/ARCHITECTURE.md`, `docs/TESTING.md`, and `docs/JOURNAL.md`.
 - **Local Windows checks (invariants + native C++ host tests):** `.\tools\Dev.ps1 check`
 - **Linux / Docker build & tests (`native/Dockerfile`):**
@@ -356,22 +357,236 @@ Building from source is only needed to change something; see below.
 
 ## Build
 
-```bash
-chmod +x build.sh
-./build.sh          # debug build
-./build.sh release  # release build
+Подробная пошаговая инструкция по сборке `gsm2sip` под Android-телефон, проверке APK и установке через Magisk.
+
+### 1. Выбор варианта сборки (`flavor` и `buildType`)
+
+В проекте есть два взаимоисключающих Gradle product flavors (в один APK попадает строго один SIP/RTP-стек):
+
+| Flavor | Стек | Архитектура и Android | Когда выбирать |
+|---|---|---|---|
+| `pjsip` *(по умолчанию)* | **PJSIP 2.18** (`bd4a7189`, нативный `libpjsua2.so` + `libc++_shared.so`) | `arm64-v8a`, Android 8.0+ (`minSdk 26`) | Тестирование нового стека (Этап 1: регистрация, входящие/исходящие вызовы, DTMF RFC 4733, тестовый звук tone/loopback/silence; голосовой мост GSM↔SIP подключается на Этапе 2) |
+| `legacy` | Исходный Kotlin SIP/RTP-стек | Любая (без нативных `.so` в APK) | Полноценный голосовой мост GSM↔SIP прямо сейчас, резервная сборка для отката или 32-битные телефоны (`armeabi-v7a`, например Galaxy S4 Mini) |
+
+И два типа сборки:
+
+| Тип | Назначение | Подпись APK |
+|---|---|---|
+| `debug` *(по умолчанию)* | Разработка и быстрые тестовые сборки (`debuggable=true`) | Стандартный `~/.android/debug.keystore` |
+| `release` | **Рекомендуется для телефона** (`debuggable=false` — ART лучше оптимизирует аудио-циклы) | Намеренно подписывается тем же `~/.android/debug.keystore` (`androiddebugkey` / `android`), чтобы `debug` и `release` APK заменяли друг друга в Magisk без конфликта подписи |
+
+### 2. Что получается на выходе
+
+Скрипт `./build.sh [debug|release] [pjsip|legacy]` собирает два файла в корне репозитория:
+
+- `gateway-magisk.zip` — готовый Magisk-модуль, внутри которого лежат `system/priv-app/Gateway/Gateway.apk`, системные разрешения (`privapp-permissions-gateway.xml`), `sepolicy.rule`, `system.prop` и аудио-утилиты (`tinymix`, `tinymix32`, `tinypcm`, `tinypcm32`, `tinycap`, `abox_pos.ko`). **Именно этот архив нужно устанавливать на телефон.**
+- `gateway.apk` — копия собранного APK (`app/build/outputs/apk/<flavor>/<buildType>/app-<flavor>-<buildType>.apk`) для проверки и диагностики. Не ставьте его поверх Magisk-модуля через `adb install`.
+
+> **Примечание по архитектурам:** `legacy` APK не содержит нативных библиотек, а `pjsip` APK собирается под `arm64-v8a` (`libpjsua2.so` + `libc++_shared.so` упакованы без сжатия с выравниванием 4 КБ, `android:extractNativeLibs=false`). Утилита `tinymix` в Magisk-модуле архитектурозависима (ALSA ioctl-структуры содержат `long`), поэтому модуль включает и 64-битную, и 32-битную версии, а `install.sh` выбирает нужную при прошивке.
+
+---
+
+### 3. Способ 1 (рекомендуемый): сборка через Docker (Windows / Linux / macOS)
+
+Самый надёжный способ: ничего не нужно устанавливать в систему кроме Docker. В образ `native/Dockerfile` уже входят Ubuntu 22.04, OpenJDK 17, Android SDK (`android-34`, `build-tools;34.0.0`, `platform-tools`), Android NDK `26.3.11579264`, SWIG, CMake, Ninja, `zip`/`unzip`.
+
+**Требования:**
+- Docker Desktop (Windows/macOS) или Docker Engine (Linux);
+- ~10–15 ГБ свободного места на диске;
+- доступ в интернет при первой сборке (скачивание PJSIP 2.18 и зависимостей Gradle; дальше всё кэшируется).
+
+#### Шаг 1. Собрать сборочный Docker-образ (один раз)
+
+Windows (PowerShell из корня репозитория):
+```powershell
+.\tools\Dev.ps1 docker-image
 ```
 
-Outputs:
-- `gateway-magisk.zip` — Magisk module containing the APK, permissions, and audio tools (tinymix, tinycap). This is the only file you need to install.
+Linux / macOS:
+```bash
+docker build -f native/Dockerfile -t gsm2sip-pjsip-builder:latest .
+```
 
-The APK itself is architecture-independent, but `tinymix` is not: the ALSA
-control ioctls encode the size of structs containing `long`, so an arm64 build
-and an armeabi-v7a build speak different ioctl ABIs and neither works on the
-other's kernel.  The module ships both and `install.sh` picks the matching one
-at flash time.  Getting this wrong fails quietly rather than loudly — the wrong
-binary is still marked executable, so it looks present while every mixer
-command dies with `not executable: 64-bit ELF file`.
+#### Шаг 2. Собрать `gateway.apk` и `gateway-magisk.zip`
+
+Используйте два постоянных Docker-тома:
+- `gsm2sip-gradle-cache` (`/root/.gradle`) — чтобы Gradle не скачивал зависимости заново;
+- `gsm2sip-android-keys` (`/root/.android`) — чтобы `debug.keystore` сохранялся между сборками и подпись APK на телефоне не менялась.
+
+> `SKIP_INSTALL=1` отключает попытку автоустановки через `adb` внутри контейнера — скрипт просто собирает `gateway.apk` и `gateway-magisk.zip` в корне проекта.
+
+**Windows (PowerShell):**
+
+```powershell
+# 1) PJSIP 2.18 — debug (быстрая тестовая сборка)
+docker run --rm `
+  -v "${PWD}:/work" `
+  -v gsm2sip-gradle-cache:/root/.gradle `
+  -v gsm2sip-android-keys:/root/.android `
+  -w /work gsm2sip-pjsip-builder:latest `
+  bash -lc "SKIP_INSTALL=1 ./build.sh debug pjsip"
+
+# 2) PJSIP 2.18 — release (рекомендуется для телефона; при первом запуске создаст debug.keystore)
+docker run --rm `
+  -v "${PWD}:/work" `
+  -v gsm2sip-gradle-cache:/root/.gradle `
+  -v gsm2sip-android-keys:/root/.android `
+  -w /work gsm2sip-pjsip-builder:latest `
+  bash -lc '[ -f /root/.android/debug.keystore ] || (mkdir -p /root/.android && keytool -genkeypair -v -keystore /root/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"); SKIP_INSTALL=1 ./build.sh release pjsip'
+
+# 3) Legacy-стек — release (рабочий голосовой мост GSM<->SIP / резервный ZIP для отката)
+docker run --rm `
+  -v "${PWD}:/work" `
+  -v gsm2sip-gradle-cache:/root/.gradle `
+  -v gsm2sip-android-keys:/root/.android `
+  -w /work gsm2sip-pjsip-builder:latest `
+  bash -lc '[ -f /root/.android/debug.keystore ] || (mkdir -p /root/.android && keytool -genkeypair -v -keystore /root/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"); SKIP_INSTALL=1 ./build.sh release legacy'
+```
+
+**Linux / macOS (bash / zsh):**
+
+```bash
+# PJSIP 2.18 — debug
+docker run --rm \
+  -v "$(pwd):/work" \
+  -v gsm2sip-gradle-cache:/root/.gradle \
+  -v gsm2sip-android-keys:/root/.android \
+  -w /work gsm2sip-pjsip-builder:latest \
+  bash -lc "SKIP_INSTALL=1 ./build.sh debug pjsip"
+
+# PJSIP 2.18 — release (для legacy замените pjsip на legacy)
+docker run --rm \
+  -v "$(pwd):/work" \
+  -v gsm2sip-gradle-cache:/root/.gradle \
+  -v gsm2sip-android-keys:/root/.android \
+  -w /work gsm2sip-pjsip-builder:latest \
+  bash -lc '[ -f /root/.android/debug.keystore ] || (mkdir -p /root/.android && keytool -genkeypair -v -keystore /root/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"); SKIP_INSTALL=1 ./build.sh release pjsip'
+```
+
+**Вспомогательные команды для Windows (`tools/Dev.ps1`):**
+- `.\tools\Dev.ps1 check` — локальные проверки без Docker (авто-инварианты + нативные C++ unit-тесты).
+- `.\tools\Dev.ps1 docker-pjsip-test` — интеграционные C++-тесты PJSIP 2.18 на Linux в Docker.
+- `.\tools\Dev.ps1 docker-android-build` — сборка `libpjsua2.so` (`arm64-v8a`), прогон `testPjsipDebugUnitTest` и сборка `app/build/outputs/apk/pjsip/debug/app-pjsip-debug.apk` (без упаковки `gateway-magisk.zip`).
+
+---
+
+### 4. Способ 2: нативная сборка на Debian / Ubuntu Linux (без Docker)
+
+#### Шаг 1. Первичная настройка окружения (один раз)
+
+```bash
+chmod +x setup.sh build.sh native/build-pjsip.sh
+sudo ./setup.sh
+```
+
+`setup.sh` установит OpenJDK 17, `build-essential`, `swig`, `file`, `zip`/`unzip`, Android SDK (`/opt/android-sdk`, `platforms;android-34`, `build-tools;34.0.0`, `platform-tools`), Android NDK `26.3.11579264`, Gradle 8.5 wrapper, а также создаст `local.properties` и `.env.build`.
+
+#### Шаг 2. Сборка APK и Magisk-модуля
+
+```bash
+source .env.build
+
+# Если это первая release-сборка на чистой машине и ~/.android/debug.keystore ещё нет:
+[ -f "$HOME/.android/debug.keystore" ] || (
+  mkdir -p "$HOME/.android"
+  keytool -genkeypair -v -keystore "$HOME/.android/debug.keystore" \
+    -storepass android -alias androiddebugkey -keypass android \
+    -keyalg RSA -keysize 2048 -validity 10000 \
+    -dname "CN=Android Debug,O=Android,C=US"
+)
+
+# Выберите нужный вариант:
+SKIP_INSTALL=1 ./build.sh debug pjsip     # PJSIP 2.18 debug
+SKIP_INSTALL=1 ./build.sh release pjsip   # PJSIP 2.18 release (рекомендуется для телефона)
+SKIP_INSTALL=1 ./build.sh debug legacy    # Legacy debug
+SKIP_INSTALL=1 ./build.sh release legacy  # Legacy release (откат / 32-bit устройства)
+```
+
+Полезные переменные окружения:
+- `SKIP_INSTALL=1` — только собрать `gateway.apk` и `gateway-magisk.zip`, не запускать `adb install`;
+- `PJSIP_JOBS=8` — число параллельных потоков компиляции PJSIP (по умолчанию `nproc`);
+- `PJPROJECT_DIR=/path/to/pjproject` — локальный кэш Git-репозитория PJSIP 2.18 (коммит `bd4a7189d83d94237b6f42f3b8274664dbe6ff94`) для оффлайн-сборки;
+- `ANDROID_NDK_ROOT` или `ANDROID_NDK_HOME` — явный путь к NDK `26.3.11579264` (если SDK установлен не в `/opt/android-sdk`).
+
+---
+
+### 5. Пошаговая ручная сборка и прогон автотестов
+
+Если нужно прогнать тесты или собрать компоненты по отдельности (на Linux или внутри контейнера `gsm2sip-pjsip-builder:latest`):
+
+```bash
+# 1. Хост-тесты C++ и интеграционные тесты реального PJSIP 2.18 на Linux
+./native/build-pjsip.sh --target=linux-test
+
+# 2. Кросс-компиляция PJSIP 2.18 + SWIG + gsm2sip JNI под Android arm64-v8a
+#    (обновляет app/src/pjsip/jniLibs/arm64-v8a/{libpjsua2.so,libc++_shared.so}
+#     и app/src/pjsip/java/org/pjsip/pjsua2/*.java)
+./native/build-pjsip.sh --target=android
+
+# 3. Kotlin JVM и Robolectric unit-тесты обоих flavors
+./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest --no-daemon
+
+# 4. Сборка нужного APK без упаковки Magisk
+./gradlew assemblePjsipDebug --no-daemon    # или assemblePjsipRelease / assembleLegacyDebug / assembleLegacyRelease
+```
+
+---
+
+### 6. Проверка собранного APK перед прошивкой на телефон
+
+Перед установкой на телефон (особенно для `pjsip`-сборки) рекомендуется проверить артефакты (на Linux с Android SDK или внутри Docker-контейнера `gsm2sip-pjsip-builder:latest`):
+
+```bash
+# 1. Проверить, что extractNativeLibs=false (обязательно для Magisk /system/priv-app)
+aapt2 dump xmltree gateway.apk --file AndroidManifest.xml | grep extractNativeLibs
+# Ожидается: A: http://schemas.android.com/apk/res/android:extractNativeLibs(0x010104ea)=false
+
+# 2. Проверить 4 КБ выравнивание (zipalign)
+zipalign -c -v 4 gateway.apk | tail -n 5
+# Ожидается: Verification succesful
+
+# 3. Для pjsip-сборки: убедиться, что libpjsua2.so и libc++_shared.so внутри APK
+unzip -l gateway.apk | grep "lib/arm64-v8a/"
+
+# 4. Убедиться, что Gateway.apk упакован в Magisk-модуль
+unzip -l gateway-magisk.zip | grep "Gateway.apk"
+```
+
+---
+
+### 7. Установка на телефон, логи и безопасный откат
+
+1. **Сделайте резервную копию на телефоне (один раз перед тестированием `pjsip`):** сохраните рабочий `gateway-magisk.zip` (собранный как `./build.sh release legacy`) в `/sdcard/Download/gateway-magisk-legacy.zip`, чтобы в любой момент можно было откатиться за одну перезагрузку.
+2. **Скопируйте модуль на телефон:**
+   ```bash
+   adb devices                                   # проверьте серийник, если подключено >1 устройства
+   adb push gateway-magisk.zip /sdcard/Download/ # при >1 устройстве: adb -s <serial> push ...
+   ```
+3. **Установите через Magisk:** откройте **Magisk Manager → Modules → Install from storage**, выберите `/sdcard/Download/gateway-magisk.zip` и нажмите **Reboot** (или выполните `adb reboot`).
+4. **Не выполняйте `adb install gateway.apk` поверх Magisk-модуля.** При установке через `adb install` Android помещает копию APK в `/data/app`, что конфликтует с привилегированным `/system/priv-app/Gateway/Gateway.apk` и может лишить приложение системного разрешения `CAPTURE_AUDIO_OUTPUT`. Обновляйте приложение только повторной установкой `gateway-magisk.zip` (а если ранее ставили вручную через `adb install` — предварительно удалите пользовательское обновление: `adb uninstall com.callagent.gateway`).
+5. **Настройка после перезагрузки:**
+   - Назначьте приложением для звонков по умолчанию: `Settings → Apps → Default apps → Phone app → gsm2sip`.
+   - Откройте настройки приложения (шестерёнка в правом верхнем углу) и задайте SIP-сервер, порт, логин, пароль и **Own Number** (номер SIM в международном формате, например `+4915112345678`; на dual-SIM — для каждого слота).
+   - **Важно для `pjsip` (Stage 1 MVP):** убедитесь, что **SIP TLS** (`sip_tls`) и **SRTP** (`srtp_enabled`) **выключены** — в MVP они намеренно отключены, и при включении любой из опций движок откажется запускаться с явной ошибкой валидации (без скрытого отката на незашифрованный трафик). Адрес SIP-сервера также не должен оставаться пустым или плейсхолдером `callagent.pro`.
+6. **Проверка логов по USB (`adb logcat`):**
+   ```bash
+   # Для pjsip-сборки:
+   adb logcat -s GatewayService PjSipEngine PjCallOrchestrator GsmCallManager PJSIP
+
+   # Для legacy-сборки:
+   adb logcat -s GatewayService CallOrchestrator SipClient RtpSession GsmCallManager
+   ```
+7. **Откат:** установите сохранённый `gateway-magisk-legacy.zip` через Magisk Manager → Modules → Install from storage и перезагрузите телефон.
+
+---
+
+### 8. Частые проблемы при сборке и установке
+
+- **`Keystore file '.../.android/debug.keystore' not found` при сборке `release`:** на чистой машине или в новом Docker-томе ещё нет `debug.keystore`. Создайте его командой `keytool` из шагов выше (или один раз соберите `debug`-вариант).
+- **Конфликт подписи при переустановке после смены машины / Docker-контейнера:** всегда монтируйте один и тот же том `-v gsm2sip-android-keys:/root/.android` (или перенесите `~/.android/debug.keystore`). Если подпись всё же сменилась — выполните `adb uninstall com.callagent.gateway`, перепрошейте `gateway-magisk.zip` и перезагрузите телефон.
+- **`SIP TLS is disabled in MVP` / `SRTP is disabled in MVP` в логах `pjsip`-сборки:** откройте настройки приложения и выключите TLS и SRTP.
+- **`N devices connected — refusing to guess` в `build.sh`:** запускайте сборку с `SKIP_INSTALL=1` и передавайте `gateway-magisk.zip` на нужный телефон явно через `adb -s <serial> push gateway-magisk.zip /sdcard/Download/`.
+- **`not executable: 64-bit ELF file` на 32-битном телефоне:** `pjsip`-сборка поддерживает только `arm64-v8a` (Android 8.0+); для 32-битных `armeabi-v7a` устройств собирайте `./build.sh release legacy`.
 
 ## Device Setup
 
