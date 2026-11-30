@@ -34,7 +34,7 @@ interface SipGatewayRuntime {
   fun start()
   fun stop()
   fun retryRegistrationNow()
-  fun handleNetworkIpChanged()
+  fun handleNetworkIpChanged(newLocalIp: String = "")
   fun initiateDiallerCall(number: String)
   fun setAgentMuted(muted: Boolean)
   fun setMonitorEnabled(enabled: Boolean)

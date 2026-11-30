@@ -276,7 +276,7 @@ class GatewayService : Service() {
             currentLocalIp = newIp
             if (rt != null) {
                 broadcastLog("NET: IP changed $prevIp → $newIp, notifying SIP runtime")
-                rt.handleNetworkIpChanged()
+                rt.handleNetworkIpChanged(newIp)
             } else {
                 broadcastLog("NET: IP changed $prevIp → $newIp, reconnecting")
                 reconnect()
@@ -354,17 +354,29 @@ class GatewayService : Service() {
     private fun checkDefaultDialer(): Boolean {
         return try {
             val tm = getSystemService(Context.TELECOM_SERVICE) as android.telecom.TelecomManager
-            val holder = tm.defaultDialerPackage
-            val held = holder == packageName
-            if (held) {
-                broadcastLog("Default dialer: yes")
-            } else {
-                broadcastLog(
-                    "WARNING: not the default dialer (${holder ?: "none"}) — " +
-                        "incoming GSM calls will not reach the gateway"
-                )
+            when (val outcome = DefaultDialerHelper.ensureDefaultDialer(
+                packageName = packageName,
+                sdkInt = Build.VERSION.SDK_INT,
+                currentHolder = { tm.defaultDialerPackage },
+                execRoot = { cmd -> RootShell.execForOutput(cmd, 8_000L) },
+                log = { msg -> broadcastLog(msg) }
+            )) {
+                is DefaultDialerHelper.Outcome.AlreadyHeld -> {
+                    broadcastLog("Default dialer: yes")
+                    true
+                }
+                is DefaultDialerHelper.Outcome.SelfHealed -> {
+                    broadcastLog("Default dialer: yes (self-healed via root)")
+                    true
+                }
+                is DefaultDialerHelper.Outcome.Failed -> {
+                    broadcastLog(
+                        "WARNING: not the default dialer (${outcome.currentHolder ?: "none"}) — " +
+                            "GSM calls will not reach the gateway"
+                    )
+                    false
+                }
             }
-            held
         } catch (e: Exception) {
             broadcastLog("Default dialer check failed: ${e.message}")
             false

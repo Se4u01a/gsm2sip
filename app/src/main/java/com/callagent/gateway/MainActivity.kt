@@ -1979,19 +1979,26 @@ class MainActivity : AppCompatActivity() {
         val tm = getSystemService(Context.TELECOM_SERVICE) as TelecomManager
         if (packageName == tm.defaultDialerPackage) return
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val rm = getSystemService(Context.ROLE_SERVICE) as RoleManager
-            if (rm.isRoleAvailable(RoleManager.ROLE_DIALER) &&
-                !rm.isRoleHeld(RoleManager.ROLE_DIALER)
-            ) {
-                startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_DIALER), REQ_DEFAULT_DIALER)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val rm = getSystemService(Context.ROLE_SERVICE) as RoleManager
+                if (rm.isRoleAvailable(RoleManager.ROLE_DIALER) &&
+                    !rm.isRoleHeld(RoleManager.ROLE_DIALER)
+                ) {
+                    startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_DIALER), REQ_DEFAULT_DIALER)
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val intent = Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER).apply {
+                    putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, packageName)
+                }
+                startActivityForResult(intent, REQ_DEFAULT_DIALER)
             }
-        } else {
-            @Suppress("DEPRECATION")
-            val intent = Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER).apply {
-                putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, packageName)
-            }
-            startActivityForResult(intent, REQ_DEFAULT_DIALER)
+        } catch (e: Exception) {
+            // Magisk hides PermissionController on Qualcomm devices, so the system role
+            // dialog may be absent; GatewayService self-heals ROLE_DIALER via root.
+            android.util.Log.w("MainActivity", "Default dialer prompt unavailable: ${e.message}")
+            appendLog("Default dialer dialog unavailable (${e.message}) — service will set via root")
         }
     }
 

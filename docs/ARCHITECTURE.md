@@ -16,7 +16,7 @@
 ## 2. Структура модулей и слоёв
 
 ### Общие и legacy-модули (legacy SIP/RTP read-only до Этапа 5)
-- `app/src/main/java/com/callagent/gateway/service/GatewayService.kt` — foreground service (`phoneCall|microphone`), сетевые колбэки, уведомления, жизненный цикл; делегирует создание SIP-стека в flavor-специфичный `SipGatewayRuntimeFactory`.
+- `app/src/main/java/com/callagent/gateway/service/GatewayService.kt` + `DefaultDialerHelper.kt` — foreground service (`phoneCall|microphone`), сетевые колбэки (проброс `localIp` и `handleNetworkIpChanged(newIp)`), самовосстановление Default Dialer через root (`cmd telecom` / `cmd role`), уведомления, жизненный цикл; делегирует создание SIP-стека в flavor-специфичный `SipGatewayRuntimeFactory`.
 - `app/src/main/java/com/callagent/gateway/gsm/` — `GsmCallService` (`InCallService`), `GsmCallManager`, `CallConnectionService`.
 - `app/src/main/java/com/callagent/gateway/rtp/` — `RtpSession.kt`, `Dtmf.kt` (`DtmfRelay`, `DtmfDetector`), `RootPcm.kt`, `RootPcmCapture.kt`, `CaptureSource.kt`.
 - `app/src/main/java/com/callagent/gateway/sip/` — legacy SIP/SDP-стек (`SipClient`, `SipCall`, `SipMessage`, `SipAuth`, `SipTransport`) и `bridge/CallOrchestrator.kt`. **Не изменяются и не удаляются до Этапа 5** (подключаются только через `app/src/legacy/.../SipGatewayRuntimeFactory.kt`).

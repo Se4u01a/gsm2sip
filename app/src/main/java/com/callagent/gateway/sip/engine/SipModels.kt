@@ -23,6 +23,7 @@ data class SipConfig(
   val port: Int = 5160,
   val username: String,
   val password: String,
+  val localIp: String = "",
   val localPort: Int = 5062,
   val rtpPortStart: Int = 30000,
   val rtpPortRange: Int = 10000,

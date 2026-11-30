@@ -121,6 +121,9 @@ class PjSipEngine : SipEngine {
   @Volatile
   private var pendingIpChange: ScheduledFuture<*>? = null
 
+  @Volatile
+  private var pendingIpChangeLocalIp: String = ""
+
   private fun executeOnControl(action: () -> Unit): Boolean = synchronized(controlLock) {
     if (controlShutdown || stopping.get()) return false
     try {
@@ -236,8 +239,12 @@ class PjSipEngine : SipEngine {
     }
   }
 
-  override fun handleIpChange() {
+  override fun handleIpChange(newLocalIp: String) {
     if (!started.get() || stopping.get()) return
+    val normalizedIp = SipConfigValidator.normalizeLocalIp(newLocalIp)
+    if (normalizedIp.isNotEmpty()) {
+      pendingIpChangeLocalIp = normalizedIp
+    }
     pendingIpChange?.cancel(false)
     // Coalesce bursty Android ConnectivityManager callbacks (1.5 s debounce).
     pendingIpChange = scheduleOnControl(IP_CHANGE_DEBOUNCE_MS) {
@@ -246,8 +253,24 @@ class PjSipEngine : SipEngine {
       val ep = endpoint ?: return@scheduleOnControl
       val cfg = activeConfig ?: return@scheduleOnControl
       try {
-        val ips = refreshAllowedServerIps(cfg.server)
-        emitLog("Network IP change -> PJSIP handleIpChange (server IPs=${ips.joinToString()})")
+        val nextLocalIp = pendingIpChangeLocalIp
+        val updatedCfg = if (nextLocalIp.isNotEmpty() && nextLocalIp != cfg.localIp) {
+          val next = cfg.copy(localIp = nextLocalIp)
+          activeConfig = next
+          try {
+            account?.modify(buildAccountConfig(next))
+          } catch (e: Exception) {
+            Log.w(TAG, "Account.modify for new localIp=$nextLocalIp failed: ${e.message}")
+          }
+          next
+        } else {
+          cfg
+        }
+        val ips = refreshAllowedServerIps(updatedCfg.server)
+        emitLog(
+          "Network IP change -> PJSIP handleIpChange " +
+            "(localIp=${updatedCfg.localIp.ifEmpty { "auto" }}, server IPs=${ips.joinToString()})"
+        )
         val param = IpChangeParam()
         param.restartListener = true
         ep.handleIpChange(param)
@@ -429,10 +452,16 @@ class PjSipEngine : SipEngine {
 
     val udpCfg = TransportConfig()
     udpCfg.port = cfg.localPort.toLong()
+    if (cfg.localIp.isNotEmpty()) {
+      udpCfg.publicAddress = cfg.localIp
+    }
     ep.transportCreate(pjsip_transport_type_e.PJSIP_TRANSPORT_UDP, udpCfg)
 
     val tcpCfg = TransportConfig()
     tcpCfg.port = cfg.localPort.toLong()
+    if (cfg.localIp.isNotEmpty()) {
+      tcpCfg.publicAddress = cfg.localIp
+    }
     ep.transportCreate(pjsip_transport_type_e.PJSIP_TRANSPORT_TCP, tcpCfg)
 
     ep.libStart()
@@ -467,7 +496,7 @@ class PjSipEngine : SipEngine {
     started.set(true)
     acc.create(accCfg)
     emitLog(
-      "PJSIP 2.18 started: localPort=${cfg.localPort} (UDP+TCP), " +
+      "PJSIP 2.18 started: localIp=${cfg.localIp.ifEmpty { "auto" }} localPort=${cfg.localPort} (UDP+TCP), " +
         "server=${cfg.server}:${cfg.port}, audioMode=${cfg.stage1AudioMode}"
     )
   }
@@ -561,6 +590,9 @@ class PjSipEngine : SipEngine {
     accCfg.mediaConfig.srtpUse = pjmedia_srtp_use.PJMEDIA_SRTP_DISABLED
     accCfg.mediaConfig.transportConfig.port = cfg.rtpPortStart.toLong()
     accCfg.mediaConfig.transportConfig.portRange = cfg.rtpPortRange.toLong()
+    if (cfg.localIp.isNotEmpty()) {
+      accCfg.mediaConfig.transportConfig.publicAddress = cfg.localIp
+    }
 
     return accCfg
   }

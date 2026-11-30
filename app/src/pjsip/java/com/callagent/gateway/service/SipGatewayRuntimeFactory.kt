@@ -39,17 +39,24 @@ object SipGatewayRuntimeFactory {
       else -> Stage1AudioMode.GSM_BRIDGE
     }
 
+    // Match MainActivity UI & legacy SipClient: SRTP checkbox is disabled when TLS is off,
+    // so a stale persisted srtp_enabled=true must only take effect while sip_tls=true.
+    // SipConfigValidator still rejects explicit tlsEnabled=true or srtpEnabled=true without fallback.
+    val tlsEnabled = prefs.getBoolean("sip_tls", false)
+    val srtpEnabled = tlsEnabled && prefs.getBoolean("srtp_enabled", false)
+
     val config = SipConfig(
       server = server,
       port = port,
       username = username,
       password = password,
+      localIp = localIp,
       localPort = 5062,
       rtpPortStart = 30000,
       rtpPortRange = 10000,
       registrationExpiresSec = 1800,
-      tlsEnabled = prefs.getBoolean("sip_tls", false),
-      srtpEnabled = prefs.getBoolean("srtp_enabled", false),
+      tlsEnabled = tlsEnabled,
+      srtpEnabled = srtpEnabled,
       stunEnabled = prefs.getBoolean("use_stun", false),
       smsForwardSip = prefs.getBoolean("sms_forward_sip", false),
       stage1AudioMode = audioMode
@@ -85,8 +92,8 @@ object SipGatewayRuntimeFactory {
         engine.retryRegistrationNow()
       }
 
-      override fun handleNetworkIpChanged() {
-        engine.handleIpChange()
+      override fun handleNetworkIpChanged(newLocalIp: String) {
+        engine.handleIpChange(newLocalIp)
       }
 
       override fun initiateDiallerCall(number: String) {

@@ -124,7 +124,7 @@ object SipGatewayRuntimeFactory {
         sip.retryNow()
       }
 
-      override fun handleNetworkIpChanged() {
+      override fun handleNetworkIpChanged(newLocalIp: String) {
         onConnectionLost()
       }
 

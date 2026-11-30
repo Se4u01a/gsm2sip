@@ -27,7 +27,7 @@ interface SipEngine {
   fun start(config: SipConfig)
   fun stop()
   fun retryRegistrationNow()
-  fun handleIpChange()
+  fun handleIpChange(newLocalIp: String = "")
 
   /**
    * Place an outgoing GSM -> SIP call to [targetNumber] (SIM MSISDN or account fallback).

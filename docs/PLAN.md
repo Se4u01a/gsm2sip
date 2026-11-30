@@ -121,6 +121,23 @@
   - `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug` — PASS (`60/60` pjsip + `34/34` legacy, 0 предупреждений в новом/изменённом коде Stage 2);
   - `app-pjsip-debug.apk`: `extractNativeLibs=false`, `zipalign -c -v 4` OK, `dexdump` подтверждает наличие `GsmAudioEngine` и отсутствие legacy SIP/RTP классов.
 
+### 2.3. Полевой хотфикс: авто-назначение Default Dialer через root, привязка `localIp` в PJSIP и защита от устаревшего `srtp_enabled`
+- **Статус:** `DONE`
+- **Зависимости:** `2.2`
+- **Цель:** устранить дефекты, выявленные по результатам первого реального вызова на Poco X3 NFC (`pjsip.log` + `pcap`):
+  1. Автоматически восстанавливать роль Default Dialer через root при запуске `GatewayService` (на устройствах с Magisk-модулем `PermissionController` скрыт, и системный диалог выбора звонилки недоступен, из-за чего `GsmCallService` не привязывался и SIP → GSM звонки истекали по 45 с таймауту с `408 Request Timeout`).
+  2. Передавать `localIp` (`GatewayService.getLocalIp()`) в `TransportConfig.publicAddress` (UDP + TCP) и `AccountConfig.mediaConfig.transportConfig.publicAddress` при старте и обновлять при смене IP, чтобы PJSIP не публиковал сотовый IP (`rmnet`) вместо Wi-Fi LAN IP.
+  3. Не блокировать запуск `pjsip`-флейвора из-за устаревшего `srtp_enabled=true` в `SharedPreferences` при выключенном `sip_tls=false` (в UI чекбокс `SRTP` отключён без TLS, как в legacy `SipClient`).
+- **Изменения:**
+  - `DefaultDialerHelper.kt` + `GatewayService.kt` + `MainActivity.kt`: самовосстановление Default Dialer через root (`cmd telecom set-default-dialer` / `cmd role add-role-holder` / `telecom` + `settings`) и защита `MainActivity.requestDefaultDialerRole()` от отсутствующего `PermissionController`.
+  - `SipModels.kt`, `SipConfigValidator.kt`, `SipEngine.kt`, `SipGatewayRuntime.kt`, `PjSipEngine.kt`, `SipGatewayRuntimeFactory.kt` (`pjsip` + `legacy`), `GatewayService.kt`: нормализация и проброс `localIp` в PJSIP UDP/TCP/медиа транспорты и `handleIpChange(newLocalIp)`.
+  - `SipGatewayRuntimeFactory.kt` (`pjsip`): `srtpEnabled = tlsEnabled && prefs.getBoolean("srtp_enabled", false)` (явные `tlsEnabled=true` или `srtpEnabled=true` в `SipConfigValidator` по-прежнему жёстко отклоняются без fallback).
+  - Unit-тесты: `DefaultDialerHelperTest.kt` (5), новый тест нормализации `localIp` в `SipConfigValidatorTest.kt` (+1).
+- **Критерии приёмки:**
+  - `.\tools\Dev.ps1 check` — PASS (`64` файла, `2/2` host C++ теста);
+  - Docker Linux `ctest` — PASS (`3/3`);
+  - Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug` — PASS (`66/66` pjsip + `40/40` legacy, 0 предупреждений в новом/изменённом коде).
+
 ---
 
 ## Этап 3 — Все сценарии звонков, DTMF, re-INVITE/UPDATE, RTP-таймаут, SMS БД (`planned`)

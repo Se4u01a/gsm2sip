@@ -24,6 +24,8 @@ MANAGED_FILES = [
     "gradlew",
     "app/build.gradle.kts",
     "app/src/main/java/com/callagent/gateway/service/GatewayService.kt",
+    "app/src/main/java/com/callagent/gateway/service/DefaultDialerHelper.kt",
+    "app/src/test/java/com/callagent/gateway/service/DefaultDialerHelperTest.kt",
     "app/src/main/java/com/callagent/gateway/gsm/GsmCallManager.kt",
     "app/src/main/java/com/callagent/gateway/sms/SmsReceiver.kt",
 ]

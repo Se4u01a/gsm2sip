@@ -7,6 +7,7 @@ package com.callagent.gateway.sip.engine
  *  - Server host and username must be non-blank and must not rely on foreign placeholder defaults.
  *  - Ports and registration TTL must be in valid ranges.
  *  - STUN is always forced disabled in MVP (direct LAN/VPN FreeSWITCH deployment).
+ *  - localIp is normalized to a clean IPv4/IPv6 literal or empty string (auto-detect).
  */
 object SipConfigValidator {
 
@@ -22,6 +23,33 @@ object SipConfigValidator {
   }
 
   private val PLACEHOLDER_SERVERS = setOf("callagent.pro")
+  private val IPV4_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+  private val IPV6_REGEX = Regex("""^[0-9a-fA-F:]+$""")
+
+  /**
+   * Normalizes an advertised local IP address for SIP/RTP transport publicAddress.
+   * Returns "" for blank, unspecified ("0.0.0.0", "::"), or syntactically invalid values.
+   */
+  fun normalizeLocalIp(raw: String): String {
+    var trimmed = raw.trim()
+    if (trimmed.startsWith("[") && trimmed.endsWith("]") && trimmed.length > 2) {
+      trimmed = trimmed.substring(1, trimmed.length - 1).trim()
+    }
+    if (trimmed.isEmpty() || trimmed == "0.0.0.0" || trimmed == "::" || trimmed == "0:0:0:0:0:0:0:0") {
+      return ""
+    }
+    if (IPV4_REGEX.matches(trimmed)) {
+      val parts = trimmed.split('.')
+      if (parts.all { it.toIntOrNull()?.let { n -> n in 0..255 } == true }) {
+        return trimmed
+      }
+      return ""
+    }
+    if (trimmed.contains(':') && IPV6_REGEX.matches(trimmed) && !trimmed.contains(":::")) {
+      return trimmed
+    }
+    return ""
+  }
 
   fun validate(config: SipConfig): Result {
     val errors = mutableListOf<String>()
@@ -72,6 +100,7 @@ object SipConfigValidator {
     val normalized = config.copy(
       server = server,
       username = user,
+      localIp = normalizeLocalIp(config.localIp),
       stunEnabled = false,
       smsForwardSip = false
     )

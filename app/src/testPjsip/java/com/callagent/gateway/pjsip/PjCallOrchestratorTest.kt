@@ -512,7 +512,7 @@ class PjCallOrchestratorTest {
     override fun start(config: SipConfig) = Unit
     override fun stop() = Unit
     override fun retryRegistrationNow() = Unit
-    override fun handleIpChange() = Unit
+    override fun handleIpChange(newLocalIp: String) = Unit
   }
 
   companion object {

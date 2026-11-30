@@ -129,3 +129,31 @@
   - `testPjsipDebugUnitTest`: **60/60** (`PjCallOrchestratorTest=8`, `AudioHalDrainParserTest=5`, `GsmAudioDspTest=10`, `PlaybackPacerTest=6`, `DtmfTest=13`, `CallMediaReadinessTrackerTest=2`, `DtmfTimestampTrackerTest=3`, `RegistrationBackoffPolicyTest=2`, `SipConfigValidatorTest=5`, `SipHeaderParserTest=6`);
   - `testLegacyDebugUnitTest`: **34/34**.
 - Docker `aapt2` / `zipalign -c -v 4` / `unzip` / `dexdump` на `app-pjsip-debug.apk` — PASS (`extractNativeLibs=false`, `Verification succesful`, `libc++_shared.so` + `libpjsua2.so` STORED `compress_type=0`, `DEX: SINGLE_STACK_CLEAN + GsmAudioEngine present`).
+---
+
+## 2026-12-01 — Этап 2.3: разбор реального дампа звонка и полевой хотфикс (Default Dialer self-heal, `localIp` в PJSIP, `srtp_enabled`)
+
+### Контекст и расследование
+- Проанализированы реальный `pcap`-дамп вызова (`FreeSWITCH 172.16.10.113:5160 -> 192.168.105.92:5062`, `X-GSM-Forward: +79048526868`) и лог `pjsip.log` с телефона:
+  - SIP-сигналинг по проводу полностью корректен (`INVITE` → `100 Trying` → `180 Ringing` с `Allow` без `MESSAGE` → `408 Request Timeout` через ровно 45.0 с → `ACK` через 0.1 мс).
+  - Причина непрохождения звонка (подтверждена пользователем): приложение не было назначено звонилкой по умолчанию (Default Dialer), поэтому Android Telecom не привязывал `GsmCallService` и `onGsmCallActive` никогда не приходил. После назначения Default Dialer звонки заработали. На Qualcomm-устройствах с Magisk-модулем `PermissionController` скрыт overlay-файлом `.replace`, из-за чего интерактивный `RoleManager`-диалог недоступен, а `GatewayService.checkDefaultDialer()` ранее лишь писал `WARNING` без попытки самовосстановления через root (в отличие от `checkSmsPermission()` и `forceAllowRecordAudio()`).
+  - В `pjsip.log` также обнаружен второй реальный баг: при старте `PjSipEngine` не передавал `localIp` (`GatewayService.getLocalIp()`) в PJSIP `TransportConfig` и медиа-конфиг, из-за чего `pj_gethostip()` публиковал сотовый IP (`13.13.158.91:5062`) вместо Wi-Fi LAN IP (`192.168.105.92:5062`) до случайного срабатывания `handleIpChange`.
+  - Третий баг: в `MainActivity` чекбокс `cbCfgSrtp` отключается при снятом `cbCfgTls`, но сохраняет старое `srtp_enabled=true` в `SharedPreferences`; `pjsip` `SipGatewayRuntimeFactory` читал его без учёта `sip_tls`, что могло блокировать запуск при выключенном TLS.
+
+### Принятые решения и изменения
+- **`DefaultDialerHelper.kt` + `GatewayService.kt` + `MainActivity.kt`:**
+  - Вынесен чистый тестируемый `DefaultDialerHelper.ensureDefaultDialer(...)`: если приложение уже Default Dialer — zero root calls; иначе последовательно пробует `cmd telecom set-default-dialer`, `cmd role add-role-holder --user 0 android.app.role.DIALER` (API >= 29) и `telecom set-default-dialer` + `settings put secure dialer_default_application`, останавливаясь сразу после подтверждения роли.
+  - В `MainActivity.requestDefaultDialerRole()` добавлен `try/catch` вокруг `startActivityForResult`, чтобы скрытый Magisk-ом `PermissionController` не ронял `MainActivity.onCreate()`.
+- **Привязка `localIp` в PJSIP (`SipModels.kt`, `SipConfigValidator.kt`, `SipEngine.kt`, `SipGatewayRuntime.kt`, `PjSipEngine.kt`, `SipGatewayRuntimeFactory.kt`, `GatewayService.kt`):**
+  - Добавлено поле `SipConfig.localIp` и чистый нормализатор `SipConfigValidator.normalizeLocalIp` (отбрасывает пустые, `0.0.0.0`, `::` и невалидные строки).
+  - В `PjSipEngine`: `localIp` задаётся в `udpCfg.publicAddress`, `tcpCfg.publicAddress` и `accCfg.mediaConfig.transportConfig.publicAddress` (сокеты по-прежнему биндятся на `0.0.0.0`, но в `Via`/`Contact`/SDP `c=` сразу публикуется правильный LAN IP).
+  - В `handleIpChange(newLocalIp)` обновляется `activeConfig.localIp` и вызывается `account.modify(...)` для обновления `rtp_cfg.public_addr` перед `ep.handleIpChange(param)`.
+- **Устаревший `srtp_enabled` (`SipGatewayRuntimeFactory.kt` pjsip):** `srtpEnabled = tlsEnabled && prefs.getBoolean("srtp_enabled", false)` (соответствует `MainActivity` и legacy `SipClient`; прямой `SipConfig(srtpEnabled = true)` в `SipConfigValidator` по-прежнему жёстко отклоняется).
+- **Тесты и инварианты:** добавлены `DefaultDialerHelperTest` (5 тестов), тест `normalizesLocalIpAndDropsUnspecifiedOrInvalidValues` в `SipConfigValidatorTest` (+1), обновлены `PjCallOrchestratorTest` и `tools/check_invariants.py`.
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`INVARIANTS OK (64 files checked)`, host CTest `2/2`).
+- Docker `ctest --test-dir native/build-linux --output-on-failure` — PASS (`3/3` в `1.71 s`).
+- Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon` — PASS (`BUILD SUCCESSFUL`, 0 предупреждений в новом/изменённом коде):
+  - `testPjsipDebugUnitTest`: **66/66**;
+  - `testLegacyDebugUnitTest`: **40/40**.
