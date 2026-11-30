@@ -18,7 +18,7 @@ native/build-host/
 native/build-linux/
 native/build-android/
 native/out/
-app/src/pjsip/java/org/pjsip/
+app/src/pjsip/java/org/pjsip/pjsua2/
 app/src/pjsip/jniLibs/
 
 # IDE

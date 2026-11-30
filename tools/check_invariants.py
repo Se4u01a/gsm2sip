@@ -66,9 +66,9 @@ def collect_managed_files() -> list[pathlib.Path]:
         for p in d.rglob("*"):
             if not p.is_file():
                 continue
-            # Ignore generated SWIG bindings under app/src/pjsip/java/org/pjsip
+            # Ignore generated SWIG bindings under app/src/pjsip/java/org/pjsip/pjsua2
             rel_posix = p.relative_to(ROOT).as_posix()
-            if rel_posix.startswith("app/src/pjsip/java/org/pjsip/"):
+            if rel_posix.startswith("app/src/pjsip/java/org/pjsip/pjsua2/"):
                 continue
             if rel_posix.startswith("app/src/pjsip/jniLibs/"):
                 continue
@@ -114,7 +114,7 @@ def check_file_hygiene(errors: list[str]) -> int:
 
 
 def check_architecture_boundaries(errors: list[str]) -> None:
-    # 1. No org.pjsip.pjsua2 imports outside app/src/pjsip/
+    # 1. No org.pjsip.* imports outside app/src/pjsip/
     for base in ("app/src/main", "app/src/legacy", "app/src/test"):
         d = ROOT / base
         if not d.is_dir():
@@ -122,12 +122,12 @@ def check_architecture_boundaries(errors: list[str]) -> None:
         for p in d.rglob("*.kt"):
             rel = p.relative_to(ROOT).as_posix()
             text = p.read_text(encoding="utf-8")
-            if re.search(r"^\s*import\s+org\.pjsip\.pjsua2\b", text, re.MULTILINE):
+            if re.search(r"^\s*import\s+org\.pjsip\.", text, re.MULTILINE):
                 errors.append(
-                    f"[ARCH] Forbidden org.pjsip.pjsua2 import outside app/src/pjsip/: {rel}"
+                    f"[ARCH] Forbidden org.pjsip.* import outside app/src/pjsip/: {rel}"
                 )
 
-    # 2. No legacy SipClient / SipCall / RtpSession imports inside app/src/pjsip/
+    # 2. No legacy SipClient / SipCall / RtpSession / StunClient imports inside app/src/pjsip/
     pjsip_dir = ROOT / "app/src/pjsip"
     if pjsip_dir.is_dir():
         forbidden = (
@@ -135,6 +135,7 @@ def check_architecture_boundaries(errors: list[str]) -> None:
             "com.callagent.gateway.sip.SipCall",
             "com.callagent.gateway.sip.SipBuilder",
             "com.callagent.gateway.rtp.RtpSession",
+            "com.callagent.gateway.net.StunClient",
         )
         for p in pjsip_dir.rglob("*.kt"):
             rel = p.relative_to(ROOT).as_posix()

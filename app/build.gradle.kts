@@ -15,6 +15,32 @@ android {
         versionName = "1.4.18"
     }
 
+    // Single-stack compile-time separation:
+    //   - `pjsip`  : PJSIP 2.18 (arm64-v8a) via app/src/pjsip/
+    //   - `legacy` : untouched custom SIP/RTP stack via app/src/legacy/ (for rollback until Stage 5)
+    flavorDimensions += "sipStack"
+    productFlavors {
+        create("pjsip") {
+            dimension = "sipStack"
+            buildConfigField("String", "SIP_STACK", "\"pjsip\"")
+            ndk {
+                abiFilters += "arm64-v8a"
+            }
+        }
+        create("legacy") {
+            dimension = "sipStack"
+            buildConfigField("String", "SIP_STACK", "\"legacy\"")
+        }
+    }
+
+    // Store uncompressed page-aligned .so inside APK (extractNativeLibs=false),
+    // required for Magisk /system/priv-app installation without manual .so extraction.
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+    }
+
     // A release build is signed with the same debug key the debug build uses.
     // That is deliberate: it keeps the signature identical, so a release APK can
     // replace a debug one inside the Magisk module without PackageManager

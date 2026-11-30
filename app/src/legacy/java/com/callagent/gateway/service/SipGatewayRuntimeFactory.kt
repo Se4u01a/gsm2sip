@@ -1,0 +1,132 @@
+package com.callagent.gateway.service
+
+import android.content.Context
+import android.net.Network
+import android.util.Log
+import com.callagent.gateway.bridge.CallOrchestrator
+import com.callagent.gateway.net.StunClient
+import com.callagent.gateway.sip.SipBuilder
+import com.callagent.gateway.sip.SipClient
+import com.callagent.gateway.sip.engine.SipGatewayRuntime
+
+/**
+ * Flavor `legacy` runtime factory.
+ *
+ * Wraps the existing untouched SipClient + CallOrchestrator + StunClient stack
+ * so the legacy APK remains 100% intact for rollback until Stage 5 cleanup.
+ */
+object SipGatewayRuntimeFactory {
+
+  private const val TAG = "LegacySipRuntime"
+
+  fun create(
+    service: GatewayService,
+    server: String,
+    port: Int,
+    username: String,
+    password: String,
+    localIp: String,
+    activeNetwork: Network?,
+    orchestratorListener: CallOrchestrator.OrchestratorListener,
+    logCallback: (String) -> Unit,
+    onConnectionLost: () -> Unit
+  ): SipGatewayRuntime {
+    val prefs = service.getSharedPreferences("gateway", Context.MODE_PRIVATE)
+    SipBuilder.codecMode = prefs.getString("codec", "g722") ?: "g722"
+
+    val useStun = prefs.getBoolean("use_stun", true)
+    val stunResult = if (!useStun) null else try {
+      StunClient.discover(network = activeNetwork)
+    } catch (e: Exception) {
+      Log.e(TAG, "STUN exception: ${e.javaClass.simpleName}: ${e.message}")
+      null
+    }
+    val publicIp = stunResult?.publicIp ?: localIp
+    when {
+      !useStun ->
+        logCallback("STUN off — direct SIP, advertising $localIp")
+
+      stunResult != null ->
+        logCallback("STUN public IP: ${stunResult.publicIp}:${stunResult.publicPort}")
+
+      else ->
+        logCallback("STUN failed, using local IP for SDP")
+    }
+
+    val useTls = prefs.getBoolean("sip_tls", false)
+    if (useTls) logCallback("SIP transport: TLS to $server:$port")
+
+    val sip = SipClient(
+      username = username,
+      password = password,
+      serverDomain = server,
+      serverPort = port,
+      localIp = localIp,
+      localPort = 5062,
+      network = activeNetwork,
+      publicIp = publicIp,
+      useTls = useTls,
+      srtpRequested = prefs.getBoolean("srtp_enabled", false)
+    )
+    val orch = CallOrchestrator(service, sip)
+    orch.listener = orchestratorListener
+    sip.logListener = { msg -> logCallback("SIP: $msg") }
+    sip.onSmsRequest = { m -> service.onSmsSendRequest(m) }
+    sip.onConnectionLost = onConnectionLost
+
+    return object : SipGatewayRuntime {
+      override val stackName: String = "legacy"
+      override val isRegistered: Boolean get() = sip.registered
+      override val bridgeStateName: String get() = orch.bridgeState.name
+      override val isCallActive: Boolean
+        get() = orch.bridgeState != CallOrchestrator.BridgeState.IDLE
+      override val isMonitoring: Boolean get() = orch.isMonitoring
+
+      override fun start() {
+        orch.start()
+        sip.start()
+      }
+
+      override fun stop() {
+        orch.stop()
+        sip.stop()
+      }
+
+      override fun retryRegistrationNow() {
+        sip.retryNow()
+      }
+
+      override fun handleNetworkIpChanged() {
+        onConnectionLost()
+      }
+
+      override fun initiateDiallerCall(number: String) {
+        orch.initiateDiallerCall(number)
+      }
+
+      override fun setAgentMuted(muted: Boolean) {
+        orch.setAgentMuted(muted)
+      }
+
+      override fun setMonitorEnabled(enabled: Boolean) {
+        orch.setMonitorEnabled(enabled)
+      }
+
+      override fun sendSipMessage(
+        targetUri: String,
+        fromUser: String,
+        body: String,
+        extraHeaders: List<String>,
+        contentType: String
+      ): Int {
+        return sip.sendSipMessage(
+          targetUri = targetUri,
+          fromUser = fromUser,
+          body = body,
+          extraHeaders = extraHeaders,
+          contentType = contentType
+        )
+      }
+    }
+  }
+}

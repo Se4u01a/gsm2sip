@@ -15,31 +15,31 @@
 
 ## 2. Структура модулей и слоёв
 
-### Текущее состояние (база `535c4a6`, legacy-стек, read-only до Этапа 5)
-- `app/src/main/java/com/callagent/gateway/service/GatewayService.kt` — foreground service (`phoneCall|microphone`), сетевые колбэки, уведомления, жизненный цикл.
-- `app/src/main/java/com/callagent/gateway/bridge/CallOrchestrator.kt` — оркестрация состояний GSM↔SIP, тайм-ауты, повторы, ожидание освобождения Qualcomm Audio HAL.
+### Общие и legacy-модули (legacy SIP/RTP read-only до Этапа 5)
+- `app/src/main/java/com/callagent/gateway/service/GatewayService.kt` — foreground service (`phoneCall|microphone`), сетевые колбэки, уведомления, жизненный цикл; делегирует создание SIP-стека в flavor-специфичный `SipGatewayRuntimeFactory`.
 - `app/src/main/java/com/callagent/gateway/gsm/` — `GsmCallService` (`InCallService`), `GsmCallManager`, `CallConnectionService`.
-- `app/src/main/java/com/callagent/gateway/rtp/` — `RtpSession.kt` (смешанные RTP + GSM-аудио), `Dtmf.kt` (`DtmfRelay`, `DtmfDetector`), `RootPcm.kt`, `RootPcmCapture.kt`, `CaptureSource.kt`.
-- `app/src/main/java/com/callagent/gateway/sip/` — legacy SIP/SDP-стек (`SipClient`, `SipCall`, `SipMessage`, `SipAuth`, `SipTransport`). **Не изменяется и не удаляется до Этапа 5.**
+- `app/src/main/java/com/callagent/gateway/rtp/` — `RtpSession.kt`, `Dtmf.kt` (`DtmfRelay`, `DtmfDetector`), `RootPcm.kt`, `RootPcmCapture.kt`, `CaptureSource.kt`.
+- `app/src/main/java/com/callagent/gateway/sip/` — legacy SIP/SDP-стек (`SipClient`, `SipCall`, `SipMessage`, `SipAuth`, `SipTransport`) и `bridge/CallOrchestrator.kt`. **Не изменяются и не удаляются до Этапа 5** (подключаются только через `app/src/legacy/.../SipGatewayRuntimeFactory.kt`).
 - `magisk/` — Magisk-модуль (`priv-app`, разрешения, `tinymix`, `tinycap`, `tinypcm`). Состав не меняется.
 
-### Целевая архитектура PJSIP-миграции (`planned` — внедряется в Этапах 1.2–2)
-Зависимости направлены к доменным/протокольным правилам; `org.pjsip.pjsua2` изолирован в адаптере `app/src/pjsip/`:
+### Реализованные слои PJSIP 2.18 (Этап 1) и дальнейшие слои (`planned` Этап 2)
+Зависимости направлены к доменным/протокольным правилам; `org.pjsip.*` изолирован в адаптере `app/src/pjsip/`:
 
 | Слой | Расположение | Ответственность |
 |---|---|---|
-| Домен / контракты SIP | `app/src/main/java/com/callagent/gateway/sip/engine/` (`planned` 1.3) | Интерфейс `SipEngine`, модели вызовов с поколением, `SipConfigValidator`, `SipHeaderParser`, `RegistrationBackoffPolicy`, `DtmfTimestampTracker`, `CallMediaReadinessTracker`. Без зависимостей на `org.pjsip.pjsua2` и Android SDK. |
-| PJSIP адаптер (Android) | `app/src/pjsip/` (`planned` 1.3) | `PjSipEngine` (поток `sip-control`, PJSUA2 `Endpoint`/`Account`/`Call`, явный `delete()`), `PjSipNativeBridge` (JNI). Включается только в Gradle flavor `pjsip`. |
-| Нативный C++-слой | `native/src/` (`planned` 1.2) | Lock-free SPSC `FrameQueue`, `GsmAudioPort` (`pjmedia_port` + `pj::AudioMedia`), `SipFilterPolicy` + `pjsip_module` (`PJSIP_MOD_PRIORITY_TSX_LAYER - 1`), JNI-функции. Линкуется в единую `libpjsua2.so`. |
+| Домен / контракты SIP | `app/src/main/java/com/callagent/gateway/sip/engine/` | `SipEngine`, `SipModels`, `SipGatewayRuntime`, `SipConfigValidator`, `SipHeaderParser`, `RegistrationBackoffPolicy`, `DtmfTimestampTracker`, `CallMediaReadinessTracker`. Без зависимостей на `org.pjsip.*` и Android SDK. |
+| PJSIP адаптер (Android) | `app/src/pjsip/` | `Gsm2SipJni` (`org.pjsip.gsm2sip`), `PjSipNativeBridge`, `PjSipEngine` (поток `sip-control`, PJSUA2 `Endpoint`/`Account`/`Call`, явный `delete()`, Этап 1 тон/эхо/тишина), `PjCallOrchestrator`, `SipGatewayRuntimeFactory`. Включается только в Gradle flavor `pjsip`. |
+| Legacy адаптер (Android) | `app/src/legacy/` | `SipGatewayRuntimeFactory` — оборачивает нетронутые `SipClient` + `CallOrchestrator` + `StunClient` для отката. Включается только в Gradle flavor `legacy`. |
+| Нативный C++-слой | `native/src/` | Lock-free SPSC `FrameQueue`, `GsmAudioPort` (`pjmedia_port` + `pj::AudioMedia`), `SipFilterPolicy` + `pjsip_module` (`PJSIP_MOD_PRIORITY_TSX_LAYER - 1`), JNI-функции (`gsm2sip_jni.cpp`). Линкуется в единую `libpjsua2.so`. |
 | GSM-аудио | `GsmAudioEngine` (`planned` 2.1) | Выделенный из `RtpSession.kt` аудиотракт GSM (`AudioRecord`/`AudioTrack`/root PCM/микшер), обмен кадрами 20 мс через `DirectByteBuffer` без вызовов `pjlib`. |
 
 ---
 
 ## 3. Потоки данных и точки интеграции
 
-- **Управление SIP (`planned` 1.3):** один выделенный поток `sip-control`, зарегистрированный через `Endpoint.libRegisterThread`. PJSIP callbacks не блокируются и не выполняют root-команды; синхронно выполняются только требуемые библиотекой решения (создание `Call`, `603` на `REFER`, отклонение `Replaces`).
-- **Аудиопоток (`planned` 1.2 / 2.2):** PJMEDIA conference bridge (16 кГц, тактирование null-устройством, `sndAutoCloseTime=-1`) ↔ C++ `GsmAudioPort` ↔ две lock-free SPSC `FrameQueue` (uplink/downlink) ↔ `DirectByteBuffer` JNI ↔ Kotlin аудиопотоки. Медиапоток PJSIP **никогда** не вызывает Java/JNI.
-- **Фильтрация входящего SIP (`planned` 1.2):** `pjsip_module` с приоритетом `PJSIP_MOD_PRIORITY_TSX_LAYER - 1`, регистрируемый до создания транспортов:
+- **Управление SIP:** один выделенный поток `sip-control`, зарегистрированный через `Endpoint.libRegisterThread`. PJSIP callbacks не блокируются и не выполняют root-команды; синхронно выполняются только требуемые библиотекой решения (создание `Call`, `603` на `REFER`, отклонение `Replaces`). Удаление `Call` (`delete()`) всегда переносится на `sip-control`.
+- **Аудиопоток (Этап 1 — тон/эхо/тишина; GSM-аудио подключается на Этапе 2):** PJMEDIA conference bridge (16 кГц, тактирование null-устройством, `sndAutoCloseTime=-1`) ↔ C++ `GsmAudioPort` ↔ две lock-free SPSC `FrameQueue` (uplink/downlink) ↔ `DirectByteBuffer` JNI ↔ Kotlin аудиопотоки (`planned` 2.2). Медиапоток PJSIP **никогда** не вызывает Java/JNI.
+- **Фильтрация входящего SIP:** `pjsip_module` (`native/src/sip_filter.cpp`) с приоритетом `PJSIP_MOD_PRIORITY_TSX_LAYER - 1`, регистрируемый до создания транспортов (плюс `use_compact_form = PJ_TRUE`):
   - чужой IP + не `ACK` → stateless `403 Forbidden`;
   - чужой IP + `ACK` → молчаливое поглощение;
   - разрешённый IP + `MESSAGE` → `405 Method Not Allowed` + `Allow` без `MESSAGE`;
@@ -51,13 +51,13 @@
 
 | Инвариант | Правило | Как проверяется |
 |---|---|---|
-| Изоляция домена от PJSUA2 | Код вне `app/src/pjsip/` не импортирует `org.pjsip.pjsua2` | `tools/check_invariants.py` |
+| Изоляция домена от PJSUA2 | Код вне `app/src/pjsip/` не импортирует `org.pjsip.*`; `sip/engine/` не импортирует `android.*` | `tools/check_invariants.py` |
 | Один SIP-стек в APK | Выбор стека только compile-time (Gradle flavors `pjsip` / `legacy`), без скрытого runtime-переключателя | `tools/check_invariants.py` + `app/build.gradle.kts` |
-| Запрет TLS/SRTP в MVP | Включённые `sip_tls` или `srtp_enabled` блокируют запуск шлюза с явной ошибкой, без отката в открытый режим | Unit-тесты `SipConfigValidator` (`planned` 1.3) |
-| Запрет правок legacy-стека | Файлы `app/src/main/java/com/callagent/gateway/sip/{SipClient,SipCall,SipMessage,SipAuth,SipTransport}.kt` и `rtp/RtpSession.kt` не модифицируются на Этапе 1 | `git diff` / ревью |
+| Запрет TLS/SRTP в MVP | Включённые `sip_tls` или `srtp_enabled` блокируют запуск шлюза с явной ошибкой, без отката в открытый режим | `SipConfigValidatorTest` + `PjSipEngine.start` |
+| Запрет правок legacy-стека | Файлы `app/src/main/java/com/callagent/gateway/sip/{SipClient,SipCall,SipMessage,SipAuth,SipTransport}.kt`, `bridge/CallOrchestrator.kt` и `rtp/RtpSession.kt` не модифицируются на Этапе 1 | `git diff` / ревью |
 | Фиксированная версия PJSIP | PJPROJECT строго тег `2.18`, коммит `bd4a7189d83d94237b6f42f3b8274664dbe6ff94`; никаких ручных правок в дереве | `native/build-pjsip.sh` + `tools/check_invariants.py` |
-| Единая `libpjsua2.so` | Весь собственный C++ линкуется в `libpjsua2.so` (не отдельная `.so` со вторым экземпляром глобального состояния PJSIP) | `native/build-pjsip.sh` |
-| Потоки без `pjlib` | `FrameQueue` не вызывает `pjlib` и не блокируется, пустая очередь отдаёт нули | C++ unit-тесты `test_frame_queue` (`planned` 1.2) |
+| Единая `libpjsua2.so` | Весь собственный C++ линкуется в `libpjsua2.so`; JNI-класс `org.pjsip.gsm2sip.Gsm2SipJni` экспортируется через штатный `pjsua2jni.map` без дублирования `JNI_OnLoad` | `native/build-pjsip.sh` (`nm -D` проверка) |
+| Потоки без `pjlib` | `FrameQueue` не вызывает `pjlib` и не блокируется, пустая очередь отдаёт нули | `test_frame_queue` + `tools/check_invariants.py` |
 | Гигиена файлов и PowerShell 5.1 | UTF-8 без BOM, нет смешанных CRLF/LF, `.ps1` строго чистый ASCII | `tools/check_invariants.py` |
 
 ---
@@ -76,8 +76,8 @@
 ## 6. Жизненный цикл, потокобезопасность и ограничения
 
 - `targetSdk = 34` (не поднимать до 35 без отдельной проверки запрета запуска foreground service `phoneCall` из `BOOT_COMPLETED`).
-- `minSdk = 26`, `ABI = arm64-v8a`, `extractNativeLibs = false` (несжатые `.so` в APK + `zipalign`) для загрузки из `priv-app` без изменения структуры Magisk-модуля.
-- Объекты PJSUA2 `Account` и `Call` удерживаются по сильной ссылке и освобождаются явным `delete()` в потоке `sip-control`.
+- `minSdk = 26`, `ABI = arm64-v8a`, `extractNativeLibs = false` (`packaging.jniLibs.useLegacyPackaging = false`, несжатые `.so` в APK + `zipalign`) для загрузки из `priv-app` без изменения структуры Magisk-модуля.
+- Объекты PJSUA2 `Endpoint`, `LogWriter`, `Account`, `ToneGenerator` и `Call` удерживаются по сильной ссылке и освобождаются явным `delete()` в потоке `sip-control`.
 - `GsmAudioPort` освобождает ресурсы только в `on_destroy` по `pj_grp_lock_t`, так как удаление порта из PJMEDIA conference bridge асинхронно.
 - Все изменения остаются локальными (передаются патчами); лицензия PJSIP (GPL v2+ / commercial) ограничивает использование внутренним контуром компании.
 
@@ -91,3 +91,4 @@
 3. **SIP-фильтр на приоритете `PJSIP_MOD_PRIORITY_TSX_LAYER - 1`** (приоритет перед PJSUA обходился внутридиалоговыми `BYE`/`MESSAGE`).
 4. **Compile-time разделение стеков (Gradle flavors `pjsip` и `legacy`)**: сохраняет нетронутый legacy-код до Этапа 5 и гарантирует физическое наличие ровно одного SIP-стека в APK.
 5. **Набор кодеков MVP:** PCMA, PCMU, G.722, `telephone-event` (RFC 4733); порядок собственного предложения `PCMA, PCMU, G722`; TLS/SRTP/STUN/видео отключены.
+6. **JNI-пакет `org.pjsip.gsm2sip.Gsm2SipJni`:** позволяет линковать наш C++ в единую `libpjsua2.so` и экспортировать символы через штатный `pjsua2jni.map` (`Java_org_pjsip_*;`) без модификации upstream PJPROJECT.

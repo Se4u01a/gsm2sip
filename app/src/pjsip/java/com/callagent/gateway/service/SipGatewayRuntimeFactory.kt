@@ -1,0 +1,112 @@
+package com.callagent.gateway.service
+
+import android.content.Context
+import android.net.Network
+import com.callagent.gateway.bridge.CallOrchestrator
+import com.callagent.gateway.pjsip.PjCallOrchestrator
+import com.callagent.gateway.pjsip.PjSipEngine
+import com.callagent.gateway.sip.engine.SipConfig
+import com.callagent.gateway.sip.engine.SipGatewayRuntime
+import com.callagent.gateway.sip.engine.Stage1AudioMode
+
+/**
+ * Flavor `pjsip` runtime factory.
+ *
+ * Single-stack guarantee: this flavor NEVER imports or instantiates legacy
+ * SipClient / SipCall / SipBuilder / RtpSession / StunClient.
+ */
+object SipGatewayRuntimeFactory {
+
+  fun create(
+    service: GatewayService,
+    server: String,
+    port: Int,
+    username: String,
+    password: String,
+    localIp: String,
+    @Suppress("UNUSED_PARAMETER") activeNetwork: Network?,
+    orchestratorListener: CallOrchestrator.OrchestratorListener,
+    logCallback: (String) -> Unit,
+    @Suppress("UNUSED_PARAMETER") onConnectionLost: () -> Unit
+  ): SipGatewayRuntime {
+    val prefs = service.getSharedPreferences("gateway", Context.MODE_PRIVATE)
+    val stage1Mode = when (prefs.getString("stage1_audio_mode", "tone")?.lowercase()) {
+      "silence" -> Stage1AudioMode.SILENCE
+      "loopback" -> Stage1AudioMode.LOOPBACK
+      else -> Stage1AudioMode.TONE
+    }
+
+    val config = SipConfig(
+      server = server,
+      port = port,
+      username = username,
+      password = password,
+      localPort = 5062,
+      rtpPortStart = 30000,
+      rtpPortRange = 10000,
+      registrationExpiresSec = 1800,
+      tlsEnabled = prefs.getBoolean("sip_tls", false),
+      srtpEnabled = prefs.getBoolean("srtp_enabled", false),
+      stunEnabled = prefs.getBoolean("use_stun", false),
+      smsForwardSip = prefs.getBoolean("sms_forward_sip", false),
+      stage1AudioMode = stage1Mode
+    )
+
+    val engine = PjSipEngine()
+    val orchestrator = PjCallOrchestrator(service, engine)
+    orchestrator.listener = orchestratorListener
+    orchestrator.logListener = { msg -> logCallback("SIP: $msg") }
+
+    logCallback("Stack: PJSIP 2.18 (localIp=$localIp, stage1Audio=$stage1Mode)")
+
+    return object : SipGatewayRuntime {
+      override val stackName: String = "pjsip-2.18"
+      override val isRegistered: Boolean get() = engine.isRegistered
+      override val bridgeStateName: String get() = orchestrator.bridgeState.name
+      override val isCallActive: Boolean
+        get() = orchestrator.bridgeState != CallOrchestrator.BridgeState.IDLE
+      override val isMonitoring: Boolean get() = orchestrator.isMonitoring
+
+      override fun start() {
+        orchestrator.start()
+        engine.start(config)
+      }
+
+      override fun stop() {
+        orchestrator.stop()
+        engine.stop()
+      }
+
+      override fun retryRegistrationNow() {
+        engine.retryRegistrationNow()
+      }
+
+      override fun handleNetworkIpChanged() {
+        engine.handleIpChange()
+      }
+
+      override fun initiateDiallerCall(number: String) {
+        orchestrator.initiateDiallerCall(number)
+      }
+
+      override fun setAgentMuted(muted: Boolean) {
+        orchestrator.setAgentMuted(muted)
+      }
+
+      override fun setMonitorEnabled(enabled: Boolean) {
+        orchestrator.setMonitorEnabled(enabled)
+      }
+
+      override fun sendSipMessage(
+        targetUri: String,
+        fromUser: String,
+        body: String,
+        extraHeaders: List<String>,
+        contentType: String
+      ): Int {
+        logCallback("WARN: Outbound SIP MESSAGE disabled in PJSIP MVP (target=$targetUri)")
+        return 405
+      }
+    }
+  }
+}

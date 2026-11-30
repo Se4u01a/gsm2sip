@@ -58,3 +58,23 @@
   - `INVARIANTS OK (26 files checked in 18 ms)`
   - CMake/Ninja сборка `test_frame_queue` и `test_sip_filter_policy` без предупреждений
   - `ctest --output-on-failure`: `100% tests passed out of 2` (`frame_queue` 0.07 s, `sip_filter_policy` 0.01 s).
+
+## 2026-11-30 — Этап 1.3: Kotlin `SipEngine`, доменные правила, `PjSipEngine` и Gradle flavor `pjsip`
+
+### Контекст и факты
+- Сверены реальные SWIG-контракты PJPROJECT 2.18 (`pjsua2.i`, `symbols.i`, `MyApp.java`, `account.hpp`, `call.hpp`, `media.hpp`, `endpoint.hpp`):
+  - `pjsua2.i` перехватывает и проглатывает `UnsatisfiedLinkError` при загрузке `libpjsua2.so` — поэтому `Gsm2SipJni.ensureLoaded()` явно загружает `c++_shared` и `pjsua2` и вызывает `nativeSelfTest()`;
+  - флаги `PJMEDIA_STREAM_DTMF_IS_UPDATE = (1 << 0)` и `PJMEDIA_STREAM_DTMF_IS_END = (1 << 1)` определены в `pjmedia/stream.h` и не реэкспортируются в `symbols.i`, поэтому заданы явными константами в `PjSipEngine`;
+  - проверены точные типы полей `MediaConfig`/`UaConfig`/`LogConfig` (`unsigned` → Java `long`, `sndAutoCloseTime` → `int`, `pj_uint8_t` → `short`).
+
+### Что сделано и принятые решения
+- Создан чистый доменный слой `app/src/main/java/com/callagent/gateway/sip/engine/` без зависимостей от `android.*` и `org.pjsip.*`: `SipModels`, `SipEngine`, `SipGatewayRuntime`, `SipConfigValidator`, `SipHeaderParser`, `RegistrationBackoffPolicy`, `DtmfTimestampTracker`, `CallMediaReadinessTracker`.
+- Реализован PJSIP-адаптер в `app/src/pjsip/`: `Gsm2SipJni`, `PjSipNativeBridge`, `PjSipEngine` (выделенный поток `sip-control`, фильтр до транспортов, UDP+TCP:5062, null-dev, `sndAutoCloseTime=-1`, `textCount=0`, PCMA/PCMU/G722, 603 на REFER и Replaces, debounced `handleIpChange`, явный `delete()` вне колбэков, Stage 1 тон/эхо/тишина), `PjCallOrchestrator`, `SipGatewayRuntimeFactory`.
+- Реализован legacy-адаптер `app/src/legacy/.../SipGatewayRuntimeFactory.kt` и минимальная привязка `GatewayService.kt` к `SipGatewayRuntime` (файлы legacy SIP/RTP и `CallOrchestrator.kt` не изменялись).
+- Настроен `app/build.gradle.kts` с product flavors `pjsip` (`arm64-v8a`) и `legacy`, а также `packaging.jniLibs.useLegacyPackaging = false` (`extractNativeLibs=false`).
+- Написаны 5 JVM unit-тест классов в `app/src/test/java/com/callagent/gateway/sip/engine/`.
+- Сужен `.gitignore` и `tools/check_invariants.py` с `org/pjsip/` до `org/pjsip/pjsua2/`, чтобы `Gsm2SipJni.kt` отслеживался в Git и проверялся инвариантами.
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`INVARIANTS OK (45 files checked in 24 ms)`, `ctest`: `100% tests passed out of 2`).
+- Docker daemon на локальной Windows-машине остановлен (`docker info` rc=1); прогон `build-pjsip.sh` и `./gradlew` перенесён на запуск в Docker / Linux сборочном сервере.

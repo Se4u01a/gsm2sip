@@ -1,0 +1,97 @@
+package com.callagent.gateway.sip.engine
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class SipHeaderParserTest {
+
+  @Test
+  fun prefersXGsmForwardOverRequestUri() {
+    val raw = """
+            INVITE sip:gateway1@172.16.10.113:5160 SIP/2.0
+            Via: SIP/2.0/UDP 172.16.10.113:5160;branch=z9hG4bK1
+            From: <sip:+79001112233@172.16.10.113>;tag=abc
+            To: <sip:gateway1@172.16.10.113>
+            X-GSM-Forward: +7 (999) 123-45-67
+            P-Asserted-Identity: "SIM1" <sip:+79005556677@172.16.10.113>
+            Remote-Party-ID: <sip:+79009999999@172.16.10.113>
+
+        """.trimIndent()
+
+    val parsed = SipHeaderParser.parseIncomingInvite(raw, ownSipUsername = "gateway1")
+    assertEquals("+79991234567", parsed.destinationNumber)
+    // P-Asserted-Identity wins over From; Remote-Party-ID is ignored.
+    assertEquals("+79005556677", parsed.outboundCallerId)
+  }
+
+  @Test
+  fun fallsBackToRequestUriWhenXGsmForwardAbsent() {
+    val raw = """
+            INVITE sip:+79161234567@172.16.10.113:5160 SIP/2.0
+            From: <sip:1001@172.16.10.113>;tag=1
+            Remote-Party-ID: <sip:9999@172.16.10.113>
+
+        """.trimIndent()
+
+    val parsed = SipHeaderParser.parseIncomingInvite(raw, ownSipUsername = "gateway1")
+    assertEquals("+79161234567", parsed.destinationNumber)
+    // Without PAI, falls back to From (NOT Remote-Party-ID).
+    assertEquals("1001", parsed.outboundCallerId)
+  }
+
+  @Test
+  fun returnsNullDestinationForSelfLoopOrMissingNumberSoCallerReplies484() {
+    val selfLoop = """
+            INVITE sip:gateway1@172.16.10.113:5160 SIP/2.0
+            From: <sip:1001@172.16.10.113>;tag=1
+
+        """.trimIndent()
+
+    val parsed = SipHeaderParser.parseIncomingInvite(selfLoop, ownSipUsername = "gateway1")
+    assertNull(parsed.destinationNumber)
+
+    val nonNumeric = """
+            INVITE sip:anonymous@172.16.10.113:5160 SIP/2.0
+            X-GSM-Forward: unknown
+            From: <sip:anonymous@anonymous.invalid>;tag=2
+
+        """.trimIndent()
+
+    val parsedAnon = SipHeaderParser.parseIncomingInvite(nonNumeric, ownSipUsername = "gateway1")
+    assertNull(parsedAnon.destinationNumber)
+    assertNull(parsedAnon.outboundCallerId)
+  }
+
+  @Test
+  fun buildsOutgoingPAssertedIdentityForNormalAndAnonymousCallers() {
+    assertEquals(
+      "<sip:+79161234567@172.16.10.113>",
+      SipHeaderParser.buildPAssertedIdentityValue("+7 916 123-45-67", "172.16.10.113")
+    )
+    assertEquals(
+      "<sip:anonymous@anonymous.invalid>",
+      SipHeaderParser.buildPAssertedIdentityValue(null, "172.16.10.113")
+    )
+    assertEquals(
+      "<sip:anonymous@anonymous.invalid>",
+      SipHeaderParser.buildPAssertedIdentityValue("restricted", "172.16.10.113")
+    )
+    assertEquals(
+      "<sip:anonymous@anonymous.invalid>",
+      SipHeaderParser.buildPAssertedIdentityValue("unknown", "172.16.10.113")
+    )
+  }
+
+  @Test
+  fun buildsTargetSipUriWithAndWithoutDefaultPort() {
+    assertEquals(
+      "sip:+79001234567@172.16.10.113:5160",
+      SipHeaderParser.buildTargetSipUri("+79001234567", "172.16.10.113", 5160)
+    )
+    assertEquals(
+      "sip:+79001234567@172.16.10.113",
+      SipHeaderParser.buildTargetSipUri("+79001234567", "172.16.10.113", 5060)
+    )
+  }
+}

@@ -12,6 +12,17 @@ Bridges Android phone to any SIP server as GSM Gateway
 |--------|-----------------|----------|
 | <img src="screen1.png" width="300"> | <img src="screen2.png" width="300"> | <img src="screen3.png" width="300"> |
 
+## PJSIP 2.18 Migration (Branch `pjsip-migration`, Stage 1 Complete)
+
+This branch implements Stage 1 of migrating the SIP/RTP stack to **PJSIP 2.18** (`bd4a7189`) while keeping the legacy stack untouched for rollback via Gradle product flavors (`pjsip` vs `legacy` — only one SIP stack per APK):
+
+- **Project docs:** see `docs/STATUS.md`, `docs/PLAN.md`, `docs/ARCHITECTURE.md`, `docs/TESTING.md`, and `docs/JOURNAL.md`.
+- **Local Windows checks (invariants + native C++ host tests):** `.\tools\Dev.ps1 check`
+- **Linux / Docker build & tests (`native/Dockerfile`):**
+  - `./native/build-pjsip.sh --target=linux-test`
+  - `./native/build-pjsip.sh --target=android`
+  - `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon`
+
 ## How It Works
 
 A dedicated rooted Android phone with a local SIM card acts as a SIP-to-GSM gateway:

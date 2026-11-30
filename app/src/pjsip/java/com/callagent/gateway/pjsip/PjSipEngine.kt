@@ -1,0 +1,812 @@
+package com.callagent.gateway.pjsip
+
+import android.util.Log
+import com.callagent.gateway.sip.engine.RegistrationBackoffPolicy
+import com.callagent.gateway.sip.engine.SipCallEndInfo
+import com.callagent.gateway.sip.engine.SipCallHandle
+import com.callagent.gateway.sip.engine.SipCallProgressState
+import com.callagent.gateway.sip.engine.SipConfig
+import com.callagent.gateway.sip.engine.SipConfigValidator
+import com.callagent.gateway.sip.engine.SipDtmfEvent
+import com.callagent.gateway.sip.engine.SipEngine
+import com.callagent.gateway.sip.engine.SipHeaderParser
+import com.callagent.gateway.sip.engine.SipIncomingInvite
+import com.callagent.gateway.sip.engine.SipRegistrationState
+import com.callagent.gateway.sip.engine.Stage1AudioMode
+import org.pjsip.pjsua2.Account
+import org.pjsip.pjsua2.AccountConfig
+import org.pjsip.pjsua2.AudioMedia
+import org.pjsip.pjsua2.AuthCredInfo
+import org.pjsip.pjsua2.Call
+import org.pjsip.pjsua2.CallInfo
+import org.pjsip.pjsua2.CallOpParam
+import org.pjsip.pjsua2.Endpoint
+import org.pjsip.pjsua2.EpConfig
+import org.pjsip.pjsua2.IpChangeParam
+import org.pjsip.pjsua2.LogEntry
+import org.pjsip.pjsua2.LogWriter
+import org.pjsip.pjsua2.OnCallMediaStateParam
+import org.pjsip.pjsua2.OnCallReplaceRequestParam
+import org.pjsip.pjsua2.OnCallStateParam
+import org.pjsip.pjsua2.OnCallTransferRequestParam
+import org.pjsip.pjsua2.OnDtmfEventParam
+import org.pjsip.pjsua2.OnIncomingCallParam
+import org.pjsip.pjsua2.OnRegStateParam
+import org.pjsip.pjsua2.SipHeader
+import org.pjsip.pjsua2.SipHeaderVector
+import org.pjsip.pjsua2.ToneDesc
+import org.pjsip.pjsua2.ToneDescVector
+import org.pjsip.pjsua2.ToneGenerator
+import org.pjsip.pjsua2.TransportConfig
+import org.pjsip.pjsua2.pj_log_decoration
+import org.pjsip.pjsua2.pjmedia_srtp_use
+import org.pjsip.pjsua2.pjmedia_type
+import org.pjsip.pjsua2.pjsip_inv_state
+import org.pjsip.pjsua2.pjsip_status_code
+import org.pjsip.pjsua2.pjsip_transport_type_e
+import org.pjsip.pjsua2.pjsua_call_media_status
+import org.pjsip.pjsua2.pjsua_dtmf_method
+import org.pjsip.pjsua2.pjsua_stun_use
+import java.net.InetAddress
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * PJSIP 2.18 (PJSUA2) implementation of [SipEngine] — Stage 1 prototype.
+ *
+ * Strict architectural invariants:
+ *  - Every PJSUA2 API call from Kotlin executes on the single dedicated `sip-control` thread
+ *    registered via `Endpoint.libRegisterThread("sip-control")`.
+ *  - Strong references to [Endpoint], [LogWriter], [Account], [ToneGenerator] and active [Call]
+ *    instances are held explicitly; `delete()` is ALWAYS called on `sip-control` and NEVER from
+ *    inside a PJSIP callback or JVM finalizer.
+ *  - Custom C++ SIP security filter (stateless 403 / silent foreign ACK drop / 405 on MESSAGE /
+ *    Allow stripping / compact SIP form) is installed BEFORE transports are created.
+ *  - MVP codecs only: PCMA (255), PCMU (250), G722 (245); all others priority 0.
+ *  - No TLS, no SRTP, no STUN, no video, no text (`textCount = 0`).
+ *  - Stage 1 audio mode (before Stage 2 GSM audio wiring): plays a soft 440 Hz tone, loopback,
+ *    or empty-queue silence via `GsmAudioPort` over the PJSIP conference bridge.
+ */
+class PjSipEngine : SipEngine {
+
+  private val controlExecutor: ScheduledExecutorService =
+    Executors.newSingleThreadScheduledExecutor { r ->
+      Thread(r, "sip-control").apply { isDaemon = true }
+    }
+
+  private val started = AtomicBoolean(false)
+  private val stopping = AtomicBoolean(false)
+  private val backoff = RegistrationBackoffPolicy()
+  private val nextIncomingGen = AtomicLong(100_000L)
+
+  @Volatile
+  override var listener: SipEngine.Listener? = null
+  @Volatile
+  private var registeredFlag: Boolean = false
+  @Volatile
+  private var activeConfig: SipConfig? = null
+
+  override val isRegistered: Boolean get() = registeredFlag
+  override val username: String get() = activeConfig?.username.orEmpty()
+  override val serverDomain: String get() = activeConfig?.server.orEmpty()
+
+  // Strong references owned exclusively by sip-control thread.
+  private var endpoint: Endpoint? = null
+  private var logWriter: GatewayLogWriter? = null
+  private var account: GatewayAccount? = null
+  private var toneGenerator: ToneGenerator? = null
+  private val activeCalls = ConcurrentHashMap<Int, GatewayCall>()
+
+  @Volatile
+  private var pendingRegRetry: ScheduledFuture<*>? = null
+  @Volatile
+  private var pendingIpChange: ScheduledFuture<*>? = null
+
+  override fun start(config: SipConfig) {
+    val validation = SipConfigValidator.validate(config)
+    if (validation is SipConfigValidator.Result.Invalid) {
+      val msg = "Invalid SIP configuration: ${validation.summary}"
+      Log.e(TAG, msg)
+      listener?.onLog("ERROR: $msg")
+      listener?.onFatalError(msg)
+      throw IllegalArgumentException(msg)
+    }
+    val valid = validation as SipConfigValidator.Result.Valid
+    for (warn in valid.warnings) {
+      Log.w(TAG, warn)
+      listener?.onLog("WARN: $warn")
+    }
+
+    val normalized = valid.normalized
+    activeConfig = normalized
+    stopping.set(false)
+
+    val future = controlExecutor.submit(Callable<Unit> {
+      startOnControlThread(normalized)
+    })
+    try {
+      future.get(START_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    } catch (e: Exception) {
+      val cause = e.cause ?: e
+      val msg = "PJSIP startup failed: ${cause.message ?: cause.javaClass.simpleName}"
+      Log.e(TAG, msg, cause)
+      listener?.onLog("ERROR: $msg")
+      listener?.onFatalError(msg)
+      throw RuntimeException(msg, cause)
+    }
+  }
+
+  override fun stop() {
+    if (!stopping.compareAndSet(false, true)) return
+    pendingRegRetry?.cancel(false)
+    pendingRegRetry = null
+    pendingIpChange?.cancel(false)
+    pendingIpChange = null
+
+    try {
+      controlExecutor.submit { stopOnControlThread() }
+        .get(STOP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    } catch (e: Exception) {
+      Log.w(TAG, "Error during PJSIP stop: ${e.message}")
+    } finally {
+      started.set(false)
+      registeredFlag = false
+      controlExecutor.shutdown()
+    }
+  }
+
+  override fun retryRegistrationNow() {
+    if (!started.get() || stopping.get()) return
+    pendingRegRetry?.cancel(false)
+    pendingRegRetry = null
+    backoff.reset()
+    controlExecutor.execute {
+      ensureThreadRegistered()
+      val acc = account ?: return@execute
+      try {
+        emitLog("Manual registration retry triggered")
+        acc.setRegistration(true)
+      } catch (e: Exception) {
+        Log.w(TAG, "setRegistration(true) failed: ${e.message}")
+        scheduleRegistrationRetryLocked()
+      }
+    }
+  }
+
+  override fun handleIpChange() {
+    if (!started.get() || stopping.get()) return
+    pendingIpChange?.cancel(false)
+    // Coalesce bursty Android ConnectivityManager callbacks (1.5 s debounce).
+    pendingIpChange = controlExecutor.schedule({
+      if (!started.get() || stopping.get()) return@schedule
+      ensureThreadRegistered()
+      val ep = endpoint ?: return@schedule
+      val cfg = activeConfig ?: return@schedule
+      try {
+        val ips = resolveServerIps(cfg.server)
+        if (ips.isNotEmpty()) {
+          PjSipNativeBridge.updateAllowedServerIps(ips)
+        }
+        emitLog("Network IP change -> PJSIP handleIpChange (server IPs=${ips.joinToString()})")
+        val param = IpChangeParam()
+        param.restartListener = true
+        ep.handleIpChange(param)
+        backoff.reset()
+      } catch (e: Exception) {
+        Log.w(TAG, "handleIpChange failed: ${e.message}")
+        emitLog("WARN: handleIpChange failed: ${e.message}")
+      }
+    }, IP_CHANGE_DEBOUNCE_MS, TimeUnit.MILLISECONDS)
+  }
+
+  override fun makeCall(targetNumber: String, callerNumber: String?, generation: Long): SipCallHandle? {
+    if (!started.get() || stopping.get()) return null
+    return try {
+      controlExecutor.submit(Callable<SipCallHandle?> {
+        ensureThreadRegistered()
+        val acc = account ?: return@Callable null
+        val cfg = activeConfig ?: return@Callable null
+
+        val call = GatewayCall(acc, PJSUA_INVALID_ID, generation)
+        val prm = CallOpParam(true)
+        prm.opt.audioCount = 1L
+        prm.opt.videoCount = 0L
+        prm.opt.textCount = 0L
+
+        // RFC 3325 P-Asserted-Identity (never P-Preferred-Identity); From stays gateway account.
+        val paiHeader = SipHeader()
+        paiHeader.hName = "P-Asserted-Identity"
+        paiHeader.hValue = SipHeaderParser.buildPAssertedIdentityValue(callerNumber, cfg.server)
+        val headers = SipHeaderVector()
+        headers.add(paiHeader)
+        prm.txOption.headers = headers
+
+        val dstUri = SipHeaderParser.buildTargetSipUri(targetNumber, cfg.server, cfg.port)
+        emitLog("Outgoing SIP INVITE -> $dstUri (PAI=${paiHeader.hValue})")
+        try {
+          call.makeCall(dstUri, prm)
+        } catch (e: Exception) {
+          safeDeleteCall(call)
+          throw e
+        }
+
+        val callId = call.id
+        call.boundCallId = callId
+        activeCalls[callId] = call
+        SipCallHandle(callId = callId, generation = generation)
+      }).get(OP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    } catch (e: Exception) {
+      Log.e(TAG, "makeCall failed: ${e.message}", e)
+      emitLog("ERROR: makeCall failed: ${e.message}")
+      null
+    }
+  }
+
+  override fun sendRinging(handle: SipCallHandle) {
+    postCallOp(handle, "sendRinging") { call ->
+      val prm = CallOpParam(false)
+      prm.statusCode = pjsip_status_code.PJSIP_SC_RINGING
+      call.answer(prm)
+    }
+  }
+
+  override fun answer(handle: SipCallHandle) {
+    postCallOp(handle, "answer") { call ->
+      val prm = CallOpParam(true)
+      prm.statusCode = pjsip_status_code.PJSIP_SC_OK
+      prm.opt.audioCount = 1L
+      prm.opt.videoCount = 0L
+      prm.opt.textCount = 0L
+      call.answer(prm)
+    }
+  }
+
+  override fun reject(handle: SipCallHandle, statusCode: Int, reason: String) {
+    postCallOp(handle, "reject($statusCode)") { call ->
+      val prm = CallOpParam(false)
+      prm.statusCode = statusCode
+      if (reason.isNotEmpty()) {
+        prm.reason = reason
+      }
+      call.hangup(prm)
+    }
+  }
+
+  override fun hangup(handle: SipCallHandle, statusCode: Int, reason: String) {
+    postCallOp(handle, "hangup($statusCode)") { call ->
+      val prm = CallOpParam(false)
+      if (statusCode > 0) {
+        prm.statusCode = statusCode
+      }
+      if (reason.isNotEmpty()) {
+        prm.reason = reason
+      }
+      call.hangup(prm)
+    }
+  }
+
+  // ── Control-thread lifecycle ────────────────────────────────────────
+
+  private fun startOnControlThread(cfg: SipConfig) {
+    val nativeInfo = PjSipNativeBridge.loadAndVerify()
+    emitLog("Native library verified: $nativeInfo")
+
+    val ep = Endpoint()
+    ep.libCreate()
+    endpoint = ep
+
+    val epCfg = EpConfig()
+    epCfg.uaConfig.maxCalls = 4L
+    epCfg.uaConfig.threadCnt = 1L
+    epCfg.uaConfig.userAgent = "gsm2sip-pjsip/2.18"
+    epCfg.uaConfig.mwiUnsolicitedEnabled = false
+
+    val writer = GatewayLogWriter()
+    logWriter = writer
+    epCfg.logConfig.level = 4L
+    epCfg.logConfig.consoleLevel = 3L
+    epCfg.logConfig.writer = writer
+    epCfg.logConfig.decor = (epCfg.logConfig.decor.toInt() and
+      (pj_log_decoration.PJ_LOG_HAS_CR or pj_log_decoration.PJ_LOG_HAS_NEWLINE).inv()).toLong()
+
+    epCfg.medConfig.clockRate = 16000L
+    epCfg.medConfig.sndClockRate = 16000L
+    epCfg.medConfig.audioFramePtime = 20L
+    epCfg.medConfig.noVad = true
+    epCfg.medConfig.ecTailLen = 0L
+    epCfg.medConfig.sndAutoCloseTime = -1
+
+    ep.libInit(epCfg)
+    ensureThreadRegistered()
+
+    // Install C++ pre-transaction SIP filter BEFORE creating transports so zero
+    // unfiltered packets can ever reach the transaction layer.
+    val serverIps = resolveServerIps(cfg.server)
+    val filterRc = PjSipNativeBridge.installSipFilter(serverIps)
+    if (filterRc != 0) {
+      throw IllegalStateException("installSipFilter failed with status $filterRc")
+    }
+    emitLog("SIP filter installed (allowed server IPs: ${serverIps.joinToString()})")
+
+    val udpCfg = TransportConfig()
+    udpCfg.port = cfg.localPort.toLong()
+    ep.transportCreate(pjsip_transport_type_e.PJSIP_TRANSPORT_UDP, udpCfg)
+
+    val tcpCfg = TransportConfig()
+    tcpCfg.port = cfg.localPort.toLong()
+    ep.transportCreate(pjsip_transport_type_e.PJSIP_TRANSPORT_TCP, tcpCfg)
+
+    ep.libStart()
+    ep.audDevManager().setNullDev()
+
+    configureCodecPriorities(ep)
+
+    val portRc = PjSipNativeBridge.createAudioPorts(targetFrames = 2, maxFrames = 6)
+    if (portRc != 0) {
+      throw IllegalStateException("nativeCreateAudioPorts failed with status $portRc")
+    }
+
+    // Persistent 440 Hz tone generator for Stage 1 testing (no GSM audio yet).
+    val tg = ToneGenerator()
+    tg.createToneGenerator(16000L, 1L)
+    val td = ToneDesc()
+    td.freq1 = 440.toShort()
+    td.freq2 = 0.toShort()
+    td.on_msec = 1000.toShort()
+    td.off_msec = 0.toShort()
+    td.volume = 3000.toShort()
+    val tones = ToneDescVector()
+    tones.add(td)
+    tg.play(tones, true)
+    toneGenerator = tg
+
+    val accCfg = buildAccountConfig(cfg)
+    val acc = GatewayAccount()
+    acc.create(accCfg)
+    account = acc
+
+    started.set(true)
+    emitLog(
+      "PJSIP 2.18 started: localPort=${cfg.localPort} (UDP+TCP), " +
+        "server=${cfg.server}:${cfg.port}, stage1Audio=${cfg.stage1AudioMode}"
+    )
+  }
+
+  private fun stopOnControlThread() {
+    val ep = endpoint ?: return
+    ensureThreadRegistered()
+
+    for ((_, call) in activeCalls) {
+      try {
+        call.hangup(CallOpParam(false))
+      } catch (_: Exception) {
+      }
+      safeDeleteCall(call)
+    }
+    activeCalls.clear()
+
+    toneGenerator?.let { tg ->
+      try {
+        tg.stop()
+        tg.delete()
+      } catch (_: Exception) {
+      }
+    }
+    toneGenerator = null
+
+    try {
+      PjSipNativeBridge.destroyAudioPorts()
+    } catch (_: Exception) {
+    }
+
+    account?.let { acc ->
+      try {
+        acc.setRegistration(false)
+      } catch (_: Exception) {
+      }
+      try {
+        acc.delete()
+      } catch (_: Exception) {
+      }
+    }
+    account = null
+
+    try {
+      PjSipNativeBridge.uninstallSipFilter()
+    } catch (_: Exception) {
+    }
+
+    try {
+      ep.libDestroy()
+    } catch (e: Exception) {
+      Log.w(TAG, "libDestroy exception: ${e.message}")
+    }
+    try {
+      ep.delete()
+    } catch (_: Exception) {
+    }
+    endpoint = null
+
+    logWriter?.let { w ->
+      try {
+        w.delete()
+      } catch (_: Exception) {
+      }
+    }
+    logWriter = null
+  }
+
+  private fun buildAccountConfig(cfg: SipConfig): AccountConfig {
+    val accCfg = AccountConfig()
+    val serverAuthority = if (cfg.port == 5060) cfg.server else "${cfg.server}:${cfg.port}"
+    accCfg.idUri = "sip:${cfg.username}@${cfg.server}"
+
+    accCfg.regConfig.registrarUri = "sip:$serverAuthority"
+    accCfg.regConfig.registerOnAdd = true
+    accCfg.regConfig.timeoutSec = cfg.registrationExpiresSec.toLong()
+    // Disable PJSIP's flat built-in retry timer; our RegistrationBackoffPolicy drives retries.
+    accCfg.regConfig.retryIntervalSec = 0L
+    accCfg.regConfig.firstRetryIntervalSec = 0L
+
+    accCfg.sipConfig.authCreds.add(
+      AuthCredInfo("digest", "*", cfg.username, 0, cfg.password)
+    )
+    // Do NOT auto-200 SIP MESSAGE (C++ filter replies 405 Method Not Allowed).
+    accCfg.sipConfig.autoRespondSipMessage = false
+
+    accCfg.natConfig.iceEnabled = false
+    accCfg.natConfig.udpKaIntervalSec = 0L
+    accCfg.natConfig.sipStunUse = pjsua_stun_use.PJSUA_STUN_USE_DISABLED
+    accCfg.natConfig.mediaStunUse = pjsua_stun_use.PJSUA_STUN_USE_DISABLED
+
+    accCfg.mediaConfig.srtpUse = pjmedia_srtp_use.PJMEDIA_SRTP_DISABLED
+    accCfg.mediaConfig.transportConfig.port = cfg.rtpPortStart.toLong()
+    accCfg.mediaConfig.transportConfig.portRange = cfg.rtpPortRange.toLong()
+
+    return accCfg
+  }
+
+  private fun configureCodecPriorities(ep: Endpoint) {
+    val codecs = ep.codecEnum2()
+    for (i in 0 until codecs.size) {
+      val id = codecs[i].codecId
+      val prio: Short = when (id) {
+        "PCMA/8000/1" -> 255.toShort()
+        "PCMU/8000/1" -> 250.toShort()
+        "G722/16000/1" -> 245.toShort()
+        else -> 0.toShort()
+      }
+      ep.codecSetPriority(id, prio)
+    }
+    emitLog("Codecs configured: PCMA(255), PCMU(250), G722(245); all others disabled")
+  }
+
+  private fun resolveServerIps(server: String): List<String> {
+    val out = LinkedHashSet<String>()
+    try {
+      for (addr in InetAddress.getAllByName(server)) {
+        addr.hostAddress?.let { out.add(it) }
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "DNS resolution for $server failed: ${e.message}")
+    }
+    if (out.isEmpty()) {
+      out.add(server.trim())
+    }
+    return out.toList()
+  }
+
+  private fun ensureThreadRegistered() {
+    val ep = endpoint ?: return
+    if (!ep.libIsThreadRegistered()) {
+      ep.libRegisterThread("sip-control")
+    }
+  }
+
+  private fun postCallOp(handle: SipCallHandle, opName: String, block: (GatewayCall) -> Unit) {
+    if (!started.get() || stopping.get()) return
+    controlExecutor.execute {
+      ensureThreadRegistered()
+      val call = activeCalls[handle.callId]
+      if (call == null || call.generation != handle.generation) {
+        Log.d(TAG, "$opName ignored — call ${handle.callId} (gen ${handle.generation}) not active")
+        return@execute
+      }
+      try {
+        block(call)
+      } catch (e: Exception) {
+        Log.w(TAG, "$opName failed for call ${handle.callId}: ${e.message}")
+      }
+    }
+  }
+
+  private fun scheduleRegistrationRetryLocked() {
+    if (stopping.get() || !started.get()) return
+    pendingRegRetry?.cancel(false)
+    val delayMs = backoff.nextDelayMs()
+    emitLog("Scheduling registration retry #${backoff.attempts()} in ${delayMs / 1000}s")
+    pendingRegRetry = controlExecutor.schedule({
+      if (stopping.get() || !started.get()) return@schedule
+      ensureThreadRegistered()
+      val acc = account ?: return@schedule
+      try {
+        acc.setRegistration(true)
+      } catch (e: Exception) {
+        Log.w(TAG, "Scheduled registration retry failed: ${e.message}")
+        scheduleRegistrationRetryLocked()
+      }
+    }, delayMs, TimeUnit.MILLISECONDS)
+  }
+
+  private fun safeDeleteCall(call: GatewayCall) {
+    try {
+      call.delete()
+    } catch (e: Exception) {
+      Log.w(TAG, "call.delete() warning: ${e.message}")
+    }
+  }
+
+  private fun emitLog(msg: String) {
+    Log.i(TAG, msg)
+    listener?.onLog(msg)
+  }
+
+  // ── PJSUA2 Director subclasses ──────────────────────────────────────
+
+  private inner class GatewayLogWriter : LogWriter() {
+    override fun write(entry: LogEntry) {
+      val msg = entry.msg?.trim() ?: return
+      if (msg.isEmpty()) return
+      when {
+        entry.level <= 1 -> Log.e(PJ_LOG_TAG, msg)
+        entry.level == 2 -> Log.w(PJ_LOG_TAG, msg)
+        entry.level == 3 -> Log.i(PJ_LOG_TAG, msg)
+        else -> Log.d(PJ_LOG_TAG, msg)
+      }
+    }
+  }
+
+  private inner class GatewayAccount : Account() {
+    override fun onRegState(prm: OnRegStateParam) {
+      val code = prm.code
+      val reason = prm.reason ?: ""
+      val exp = prm.expiration.toInt()
+      val ok = code in 200..299 && exp > 0
+      registeredFlag = ok
+
+      if (ok) {
+        pendingRegRetry?.cancel(false)
+        pendingRegRetry = null
+        backoff.reset()
+        emitLog("SIP REGISTERED ($code $reason, expires=${exp}s)")
+      } else {
+        emitLog("SIP registration state: $code $reason (expires=${exp}s)")
+        if (!stopping.get()) {
+          controlExecutor.execute { scheduleRegistrationRetryLocked() }
+        }
+      }
+
+      listener?.onRegistrationChanged(
+        SipRegistrationState(
+          registered = ok,
+          statusCode = code,
+          reason = reason,
+          expirationSec = exp
+        )
+      )
+    }
+
+    override fun onIncomingCall(prm: OnIncomingCallParam) {
+      val callId = prm.callId
+      val gen = nextIncomingGen.incrementAndGet()
+      val call = GatewayCall(this, callId, gen)
+      call.boundCallId = callId
+      activeCalls[callId] = call
+
+      val rawMsg = prm.rdata?.wholeMsg ?: ""
+      val srcAddr = prm.rdata?.srcAddress ?: ""
+      val parsed = SipHeaderParser.parseIncomingInvite(rawMsg, username)
+
+      val invite = SipIncomingInvite(
+        handle = SipCallHandle(callId = callId, generation = gen),
+        rawSipMessage = rawMsg,
+        sourceAddress = srcAddr,
+        destinationNumber = parsed.destinationNumber,
+        outboundCallerId = parsed.outboundCallerId
+      )
+      emitLog(
+        "Incoming SIP INVITE callId=$callId from=$srcAddr " +
+          "dst=${parsed.destinationNumber ?: "<missing>"} cid=${parsed.outboundCallerId ?: "<none>"}"
+      )
+      listener?.onIncomingCall(invite)
+    }
+  }
+
+  private inner class GatewayCall(
+    acc: Account,
+    callId: Int,
+    val generation: Long
+  ) : Call(acc, callId) {
+
+    @Volatile
+    var boundCallId: Int = callId
+    @Volatile
+    private var connectedStage1Slot: Int = -1
+    @Volatile
+    private var connectedStage1Rate: Int = 16000
+
+    override fun onCallState(prm: OnCallStateParam) {
+      val ci: CallInfo = try {
+        info
+      } catch (e: Exception) {
+        Log.w(TAG, "onCallState getInfo failed: ${e.message}")
+        return
+      }
+
+      val id = if (ci.id >= 0) ci.id else boundCallId
+      val handle = SipCallHandle(callId = id, generation = generation)
+      val statusCode = ci.lastStatusCode
+      val reason = ci.lastReason ?: ""
+
+      val progress = when (ci.state) {
+        pjsip_inv_state.PJSIP_INV_STATE_CALLING -> SipCallProgressState.CALLING
+        pjsip_inv_state.PJSIP_INV_STATE_EARLY -> SipCallProgressState.EARLY
+        pjsip_inv_state.PJSIP_INV_STATE_CONNECTING -> SipCallProgressState.CONNECTING
+        pjsip_inv_state.PJSIP_INV_STATE_CONFIRMED -> SipCallProgressState.CONFIRMED
+        pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED -> SipCallProgressState.DISCONNECTED
+        else -> null
+      }
+
+      if (progress != null) {
+        listener?.onCallProgress(handle, progress, statusCode, reason)
+      }
+
+      if (ci.state == pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED) {
+        listener?.onCallEnded(SipCallEndInfo(handle, statusCode, reason))
+        // NEVER delete this Call synchronously inside onCallState; post to sip-control.
+        controlExecutor.execute {
+          ensureThreadRegistered()
+          disconnectStage1Audio()
+          if (activeCalls[id] === this@GatewayCall) {
+            activeCalls.remove(id)
+          }
+          safeDeleteCall(this@GatewayCall)
+        }
+      }
+    }
+
+    override fun onCallMediaState(prm: OnCallMediaStateParam) {
+      val ci: CallInfo = try {
+        info
+      } catch (e: Exception) {
+        Log.w(TAG, "onCallMediaState getInfo failed: ${e.message}")
+        return
+      }
+
+      val id = if (ci.id >= 0) ci.id else boundCallId
+      val handle = SipCallHandle(callId = id, generation = generation)
+      val mediaVec = ci.media
+      var activeAudioFound = false
+
+      for (i in 0 until mediaVec.size) {
+        val cmi = mediaVec[i]
+        if (cmi.type != pjmedia_type.PJMEDIA_TYPE_AUDIO) continue
+
+        if (cmi.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE ||
+          cmi.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_REMOTE_HOLD
+        ) {
+          try {
+            val am = getAudioMedia(i)
+            val slot = am.portId
+            val si = getStreamInfo(i.toLong())
+            val codecName = si.codecName ?: "unknown"
+            val clockRate = si.codecClockRate.toInt().let { if (it > 0) it else 8000 }
+
+            connectStage1Audio(am, slot, clockRate)
+            activeAudioFound = true
+            emitLog("Media ACTIVE callId=$id slot=$slot codec=$codecName/${clockRate}Hz")
+            listener?.onCallMediaActive(handle, slot, codecName, clockRate)
+          } catch (e: Exception) {
+            Log.w(TAG, "Failed connecting audio media idx=$i: ${e.message}")
+          }
+        }
+      }
+
+      if (!activeAudioFound) {
+        disconnectStage1Audio()
+        listener?.onCallMediaInactive(handle)
+      }
+    }
+
+    override fun onDtmfEvent(prm: OnDtmfEventParam) {
+      val digitStr = prm.digit ?: return
+      if (digitStr.isEmpty()) return
+      val id = boundCallId
+      val flags = prm.flags
+      val isRfc4733 = prm.method == pjsua_dtmf_method.PJSUA_DTMF_METHOD_RFC2833
+      val isUpdate = (flags and PJMEDIA_STREAM_DTMF_IS_UPDATE) != 0L
+      val isEnd = (flags and PJMEDIA_STREAM_DTMF_IS_END) != 0L
+
+      listener?.onDtmfReceived(
+        SipDtmfEvent(
+          handle = SipCallHandle(callId = id, generation = generation),
+          digit = digitStr[0],
+          timestampMs = prm.timestamp,
+          durationMs = prm.duration.toInt(),
+          isUpdate = isUpdate,
+          isEnd = isEnd,
+          isRfc4733 = isRfc4733
+        )
+      )
+    }
+
+    override fun onCallTransferRequest(prm: OnCallTransferRequestParam) {
+      // Explicitly decline REFER with 603 Decline (per TZ & migration plan).
+      emitLog("Declining incoming REFER -> ${prm.dstUri} with 603 Decline")
+      prm.statusCode = pjsip_status_code.PJSIP_SC_DECLINE
+      prm.newCall = null
+    }
+
+    override fun onCallReplaceRequest(prm: OnCallReplaceRequestParam) {
+      // Explicitly decline INVITE with Replaces using 603 Decline.
+      emitLog("Declining incoming Replaces request with 603 Decline")
+      prm.statusCode = pjsip_status_code.PJSIP_SC_DECLINE
+      prm.reason = "Decline"
+    }
+
+    private fun connectStage1Audio(am: AudioMedia, slot: Int, clockRateHz: Int) {
+      val mode = activeConfig?.stage1AudioMode ?: Stage1AudioMode.TONE
+      disconnectStage1Audio()
+      connectedStage1Slot = slot
+      connectedStage1Rate = if (clockRateHz == 8000) 8000 else 16000
+
+      when (mode) {
+        Stage1AudioMode.TONE -> {
+          toneGenerator?.startTransmit(am)
+        }
+
+        Stage1AudioMode.LOOPBACK -> {
+          am.startTransmit(am)
+        }
+
+        Stage1AudioMode.SILENCE -> {
+          PjSipNativeBridge.resetAudioSession(connectedStage1Rate, generation.toInt(), true)
+          PjSipNativeBridge.connectAudioPortToCall(connectedStage1Rate, slot)
+        }
+      }
+    }
+
+    private fun disconnectStage1Audio() {
+      val slot = connectedStage1Slot
+      if (slot < 0) return
+      connectedStage1Slot = -1
+      val mode = activeConfig?.stage1AudioMode ?: Stage1AudioMode.TONE
+      if (mode == Stage1AudioMode.SILENCE) {
+        try {
+          PjSipNativeBridge.disconnectAudioPortFromCall(connectedStage1Rate, slot)
+        } catch (_: Exception) {
+        }
+      }
+    }
+  }
+
+  companion object {
+    private const val TAG = "PjSipEngine"
+    private const val PJ_LOG_TAG = "PJSIP"
+    private const val PJSUA_INVALID_ID = -1
+    private const val START_TIMEOUT_MS = 15_000L
+    private const val STOP_TIMEOUT_MS = 8_000L
+    private const val OP_TIMEOUT_MS = 5_000L
+    private const val IP_CHANGE_DEBOUNCE_MS = 1_500L
+
+    // From PJPROJECT 2.18 pjmedia/include/pjmedia/stream.h (not re-exported in SWIG symbols.i).
+    private const val PJMEDIA_STREAM_DTMF_IS_UPDATE: Long = 1L shl 0
+    private const val PJMEDIA_STREAM_DTMF_IS_END: Long = 1L shl 1
+  }
+}

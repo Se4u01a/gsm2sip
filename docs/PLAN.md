@@ -51,17 +51,18 @@
   - `native/build-pjsip.sh` верифицирует точный коммит `bd4a7189d83d94237b6f42f3b8274664dbe6ff94` и поддерживает сборку Linux-тестов и Android `arm64-v8a`.
 
 ### 1.3. Kotlin-слой: `SipEngine`, доменные протокольные правила, `PjSipEngine` (Этап 1 без GSM-звука) и Gradle flavor `pjsip`
-- **Статус:** `TODO`
+- **Статус:** `DONE`
 - **Зависимости:** `1.2`
 - **Цель:** ввести чистый интерфейс `SipEngine` без утечки типов PJSUA2, реализовать доменные правила протокола (запрет TLS/SRTP в MVP, PAI/X-GSM-Forward/484, backoff регистрации 15 с..5 мин, DTMF отсев по timestamp, раздельная готовность медиа/200) и реализацию `PjSipEngine` + сборку одного SIP-стека в APK через Gradle product flavor `pjsip` (не изменяя и не удаляя legacy-стек).
 - **Изменения:**
   - `com.callagent.gateway.sip.engine`: `SipEngine.kt`, `SipModels.kt`, `SipConfigValidator.kt`, `SipHeaderParser.kt`, `RegistrationBackoffPolicy.kt`, `DtmfTimestampTracker.kt`, `CallMediaReadinessTracker.kt`, `SipGatewayRuntime.kt`;
   - `app/src/pjsip/`: `Gsm2SipJni.kt`, `PjSipNativeBridge.kt`, `PjSipEngine.kt`, `PjCallOrchestrator.kt`, `SipGatewayRuntimeFactory.kt`;
   - `app/src/legacy/`: `SipGatewayRuntimeFactory.kt` (делегирует существующим `SipClient`/`CallOrchestrator` без изменений их логики);
+  - `GatewayService.kt`: минимальная привязка к `SipGatewayRuntime` через `SipGatewayRuntimeFactory` (legacy SIP/RTP файлы не изменены);
   - `app/build.gradle.kts`: flavor dimension `sipStack` (`pjsip`, `legacy`), `packaging.jniLibs.useLegacyPackaging = false` (`extractNativeLibs=false`), ABI `arm64-v8a` для `pjsip`;
-  - JVM unit-тесты в `app/src/test/java/com/callagent/gateway/sip/engine/`.
+  - JVM unit-тесты в `app/src/test/java/com/callagent/gateway/sip/engine/` (5 тест-классов).
 - **Критерии приёмки:**
-  - инвариант «в APK только один SIP-стек» и «общий/доменный слой не импортирует `org.pjsip.pjsua2`» подтверждён авто-инвариантом;
+  - инвариант «в APK только один SIP-стек» и «общий/доменный слой не импортирует `org.pjsip.*`» подтверждён авто-инвариантом;
   - TLS или SRTP в конфиге блокируют запуск `PjSipEngine` с явной ошибкой;
   - `X-GSM-Forward` / `Request-URI` без номера дают `484 Address Incomplete`;
   - GSM → SIP добавляет `P-Asserted-Identity` (или `anonymous@anonymous.invalid`) без `P-Preferred-Identity`, From = аккаунт шлюза;

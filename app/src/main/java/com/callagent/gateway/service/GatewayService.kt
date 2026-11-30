@@ -31,8 +31,7 @@ import com.callagent.gateway.R
 import com.callagent.gateway.RootShell
 import com.callagent.gateway.bridge.CallOrchestrator
 import com.callagent.gateway.gsm.GsmCallManager
-import com.callagent.gateway.net.StunClient
-import com.callagent.gateway.sip.SipClient
+import com.callagent.gateway.sip.engine.SipGatewayRuntime
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.UUID
@@ -47,8 +46,7 @@ import kotlin.concurrent.thread
  */
 class GatewayService : Service() {
 
-    private var sipClient: SipClient? = null
-    private var orchestrator: CallOrchestrator? = null
+    @Volatile private var sipRuntime: SipGatewayRuntime? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
@@ -178,11 +176,9 @@ class GatewayService : Service() {
                 // During an active GSM call, cellular data goes SUSPENDED which
                 // fires onLost.  This is normal Android behavior — do NOT tear
                 // down the bridge.  WiFi still carries SIP/RTP traffic.
-                val busy = orchestrator?.bridgeState?.let {
-                    it != CallOrchestrator.BridgeState.IDLE
-                } ?: false
+                val busy = sipRuntime?.isCallActive == true
                 if (busy) {
-                    Log.i(TAG, "Skipping reconnect — call in progress (${orchestrator?.bridgeState})")
+                    Log.i(TAG, "Skipping reconnect — call in progress (${sipRuntime?.bridgeStateName})")
                     broadcastLog("NET: lost (ignored — call active)")
                     return
                 }
@@ -262,17 +258,25 @@ class GatewayService : Service() {
         if (cfgServer.isEmpty()) return
         // During an active call, skip network checks — cellular SUSPENDED
         // is normal and WiFi handles SIP/RTP traffic.
-        val busy = orchestrator?.bridgeState?.let {
-            it != CallOrchestrator.BridgeState.IDLE
-        } ?: false
+        val busy = sipRuntime?.isCallActive == true
         if (busy) return
         val newIp = getLocalIp()
         if (newIp == "0.0.0.0") return
         val ipChanged = newIp != currentLocalIp
-        val notRegistered = sipClient?.registered != true
-        if (ipChanged || notRegistered) {
-            if (ipChanged) broadcastLog("NET: IP changed $currentLocalIp → $newIp, reconnecting")
-            else broadcastLog("NET: registration lost, reconnecting")
+        val notRegistered = sipRuntime?.isRegistered != true
+        if (ipChanged) {
+            val prevIp = currentLocalIp
+            currentLocalIp = newIp
+            val rt = sipRuntime
+            if (rt != null) {
+                broadcastLog("NET: IP changed $prevIp → $newIp, notifying SIP runtime")
+                rt.handleNetworkIpChanged()
+            } else {
+                broadcastLog("NET: IP changed $prevIp → $newIp, reconnecting")
+                reconnect()
+            }
+        } else if (notRegistered) {
+            broadcastLog("NET: registration lost, reconnecting")
             reconnect()
         }
     }
@@ -290,11 +294,9 @@ class GatewayService : Service() {
         broadcastStatus("STARTING", "Reconnecting...")
         updateNotification(NotifState.WARN, "Connecting")
 
-        // Tear down existing client
-        orchestrator?.stop()
-        sipClient?.stop()
-        orchestrator = null
-        sipClient = null
+        // Tear down existing runtime
+        sipRuntime?.stop()
+        sipRuntime = null
 
         val gen = initGeneration.incrementAndGet()
         thread(name = "gateway-reconnect") {
@@ -413,10 +415,10 @@ class GatewayService : Service() {
                 // Tapping the offline pill should act immediately.  If there is
                 // a client, ask it to register now; if there is not, the
                 // gateway is down and needs bringing up.
-                val sip = sipClient
+                val rt = sipRuntime
                 broadcastStatus("STARTING", "Retrying…")
-                if (sip != null && !stopped) {
-                    sip.retryNow()
+                if (rt != null && !stopped) {
+                    rt.retryRegistrationNow()
                 } else {
                     // No client — a previous reconnect nulled it and never
                     // finished.  Force a fresh one rather than letting the
@@ -449,9 +451,9 @@ class GatewayService : Service() {
                 } else {
                     !agentMuted
                 }
-                orchestrator?.setAgentMuted(agentMuted)
+                sipRuntime?.setAgentMuted(agentMuted)
                 broadcastStatus(
-                    orchestrator?.bridgeState?.name ?: "IDLE",
+                    sipRuntime?.bridgeStateName ?: "IDLE",
                     if (agentMuted) "Agent muted" else "Agent unmuted"
                 )
             }
@@ -463,9 +465,9 @@ class GatewayService : Service() {
                 monitorOn = if (intent.hasExtra(EXTRA_MONITOR_ON)) {
                     intent.getBooleanExtra(EXTRA_MONITOR_ON, false)
                 } else {
-                    !(orchestrator?.isMonitoring ?: monitorOn)
+                    !(sipRuntime?.isMonitoring ?: monitorOn)
                 }
-                orchestrator?.setMonitorEnabled(monitorOn)
+                sipRuntime?.setMonitorEnabled(monitorOn)
                 updateNotification(NotifState.OK)
             }
             else -> startGateway(intent)
@@ -542,8 +544,8 @@ class GatewayService : Service() {
             try {
                 val queue = SmsStore.pending(this)
                 if (queue.isEmpty()) return@thread
-                val sip = sipClient
-                if (sip == null || !sip.registered) {
+                val sip = sipRuntime
+                if (sip == null || !sip.isRegistered) {
                     broadcastLog("SMS: ${queue.size} queued, waiting for registration")
                     scheduleSmsRetry()
                     return@thread
@@ -605,7 +607,7 @@ class GatewayService : Service() {
      * SIP account — the same routing key an inbound *call* uses, so the server
      * can map an SMS to an assistant exactly as it maps a call.
      */
-    private fun sendSmsOverSip(sip: SipClient, sms: PendingSms): Int {
+    private fun sendSmsOverSip(sip: SipGatewayRuntime, sms: PendingSms): Int {
         val prefs = getSharedPreferences("gateway", MODE_PRIVATE)
         val configuredOwn = ownNumberForSub(sms.subId)
         val target = sms.to.ifEmpty { configuredOwn }.ifEmpty { cfgUser }
@@ -954,8 +956,8 @@ class GatewayService : Service() {
 
     /** One report, as a SIP MESSAGE with a JSON body. */
     private fun sendSmsReport(sms: OutboundSms, event: String): Boolean {
-        val sip = sipClient
-        if (sip == null || !sip.registered) {
+        val sip = sipRuntime
+        if (sip == null || !sip.isRegistered) {
             broadcastLog("SMS report $event for ${sms.id} deferred — not registered")
             return false
         }
@@ -1013,7 +1015,7 @@ class GatewayService : Service() {
 
     private fun dialFromDialler(intent: Intent?) {
         val number = intent?.getStringExtra(EXTRA_NUMBER) ?: return
-        orchestrator?.initiateDiallerCall(number)
+        sipRuntime?.initiateDiallerCall(number)
             ?: broadcastLog("ERROR: Gateway not running — cannot bridge to SIP")
     }
 
@@ -1026,15 +1028,15 @@ class GatewayService : Service() {
      * to ask.
      */
     private fun broadcastCurrentStatus() {
-        val state = orchestrator?.bridgeState ?: CallOrchestrator.BridgeState.IDLE
-        val registered = sipClient?.registered == true
+        val stateName = sipRuntime?.bridgeStateName ?: CallOrchestrator.BridgeState.IDLE.name
+        val registered = sipRuntime?.isRegistered == true
         val info = when {
             stopped -> "Stopped"
-            state == CallOrchestrator.BridgeState.IDLE && registered -> "SIP registered"
-            state == CallOrchestrator.BridgeState.IDLE -> "Connecting"
-            else -> state.name
+            stateName == CallOrchestrator.BridgeState.IDLE.name && registered -> "SIP registered"
+            stateName == CallOrchestrator.BridgeState.IDLE.name -> "Connecting"
+            else -> stateName
         }
-        broadcastStatus(if (stopped) "STOPPED" else state.name, info)
+        broadcastStatus(if (stopped) "STOPPED" else stateName, info)
     }
 
     private fun reloadStats() {
@@ -1043,7 +1045,7 @@ class GatewayService : Service() {
         incomingDurationSec = totals.inDurationSec
         outgoingCalls = totals.outCalls
         outgoingDurationSec = totals.outDurationSec
-        broadcastStatus(orchestrator?.bridgeState?.name ?: "IDLE", "Stats reloaded")
+        broadcastStatus(sipRuntime?.bridgeStateName ?: "IDLE", "Stats reloaded")
     }
 
     private fun startGateway(intent: Intent?) {
@@ -1059,25 +1061,23 @@ class GatewayService : Service() {
         // + the Activity's autoStartGateway) would both see a null sipClient
         // and each bring up their own client — two sockets on :5060 and two
         // REGISTERs.
-        if (!stopped && (sipClient != null || initializing.get())) {
+        if (!stopped && (sipRuntime != null || initializing.get())) {
             Log.i(TAG, "startGateway: already running, skipping restart")
             // Broadcast current state so the Activity picks up the live status
-            val state = orchestrator?.bridgeState ?: CallOrchestrator.BridgeState.IDLE
-            val registered = sipClient?.registered == true
-            val info = when (state) {
-                CallOrchestrator.BridgeState.IDLE ->
-                    if (registered) "SIP registered" else "Connected"
-                else -> state.name
+            val stateName = sipRuntime?.bridgeStateName ?: CallOrchestrator.BridgeState.IDLE.name
+            val registered = sipRuntime?.isRegistered == true
+            val info = if (stateName == CallOrchestrator.BridgeState.IDLE.name) {
+                if (registered) "SIP registered" else "Connected"
+            } else {
+                stateName
             }
-            broadcastStatus(state.name, info)
+            broadcastStatus(stateName, info)
             return
         }
 
-        // Clean up any existing client before starting a new one
-        orchestrator?.stop()
-        sipClient?.stop()
-        orchestrator = null
-        sipClient = null
+        // Clean up any existing runtime before starting a new one
+        sipRuntime?.stop()
+        sipRuntime = null
         stopped = false
 
         // Load call stats from persistent store so counters survive restarts
@@ -1112,10 +1112,8 @@ class GatewayService : Service() {
             .putString("pass", password)
             .apply()
 
-        // Codec preference is a property of the SDP we build, so it has to be
-        // in place before the first INVITE goes out.
-        com.callagent.gateway.sip.SipBuilder.codecMode =
-            prefs.getString("codec", "g722") ?: "g722"
+        // Legacy codec preference is applied inside legacy SipGatewayRuntimeFactory;
+        // PJSIP flavor fixes MVP codecs (PCMA, PCMU, G722) in PjSipEngine.
 
         // The agent's level into the GSM uplink, as a step away from what the
         // device profile asks for.  Read here so a change applies on save
@@ -1174,13 +1172,11 @@ class GatewayService : Service() {
         // A previous client must be gone before another socket is bound to
         // :5060.  reconnect() already does this, but startGateway() and the
         // stale-init recovery reach here without it.
-        sipClient?.let {
-            Log.w(TAG, "initSipClient: stopping previous SIP client")
+        sipRuntime?.let {
+            Log.w(TAG, "initSipClient: stopping previous SIP runtime")
             broadcastLog("SIP: stopping previous client before rebind")
-            orchestrator?.stop()
             it.stop()
-            orchestrator = null
-            sipClient = null
+            sipRuntime = null
         }
 
         checkDefaultDialer()
@@ -1192,66 +1188,21 @@ class GatewayService : Service() {
         currentLocalIp = localIp
         broadcastLog("Local IP: $localIp")
 
-        // STUN: discover public IP for NAT traversal.  Optional, because a
-        // SIP server on the same network needs no public address at all —
-        // advertising one there would point the server at the far side of a
-        // NAT it never has to cross.
-        val useStun = getSharedPreferences("gateway", MODE_PRIVATE)
-            .getBoolean("use_stun", true)
-        val stunResult = if (!useStun) null else try {
-            StunClient.discover(network = activeNetwork)
-        } catch (e: Exception) {
-            Log.e(TAG, "STUN exception: ${e.javaClass.simpleName}: ${e.message}")
-            null
-        }
-        val publicIp = stunResult?.publicIp ?: localIp
-        when {
-            !useStun ->
-                broadcastLog("STUN off — direct SIP, advertising $localIp")
-            stunResult != null ->
-                broadcastLog("STUN public IP: ${stunResult.publicIp}:${stunResult.publicPort}")
-            else ->
-                broadcastLog("STUN failed, using local IP for SDP")
-        }
-
         if (stopped) return
         if (!current()) {
-            Log.w(TAG, "initSipClient: superseded during STUN (gen $gen)")
+            Log.w(TAG, "initSipClient: superseded before runtime creation (gen $gen)")
             return
         }
 
-        // TLS protects signalling only: REGISTER, INVITE and the SMS bodies
-        // in MESSAGE.  RTP is deliberately left alone, so call audio is no
-        // more or less private than it was on UDP.
-        val prefs = getSharedPreferences("gateway", MODE_PRIVATE)
-        val useTls = prefs.getBoolean("sip_tls", false)
-        if (useTls) broadcastLog("SIP transport: TLS to $cfgServer:$cfgPort")
-
-        val sip = SipClient(
-            username = cfgUser,
-            password = cfgPass,
-            serverDomain = cfgServer,
-            serverPort = cfgPort,
-            localIp = localIp,
-            // Pixel/Android Wi-Fi drops unsolicited UDP replies addressed to
-            // a user-space socket on 5060; 5062 works on both Wi-Fi and LTE.
-            localPort = 5062,
-            network = activeNetwork,
-            publicIp = publicIp,
-            useTls = useTls,
-            srtpRequested = prefs.getBoolean("srtp_enabled", false)
-        )
-        sipClient = sip
-
-        val orch = CallOrchestrator(this, sip)
-        orch.listener = object : CallOrchestrator.OrchestratorListener {
+        var createdRuntime: SipGatewayRuntime? = null
+        val orchListener = object : CallOrchestrator.OrchestratorListener {
             override fun onStateChanged(state: CallOrchestrator.BridgeState, info: String) {
                 Log.i(TAG, "Bridge: $state - $info")
                 // The call lifecycle only ever reached logcat and the status
                 // pill; the log viewer showed SIP and audio lines with no
                 // record of the call they belonged to.
                 broadcastLog("CALL: ${state.name}${if (info.isBlank()) "" else " — $info"}")
-                val registered = sip.registered
+                val registered = createdRuntime?.isRegistered == true
 
                 // Track online time
                 if (registered && onlineSince == 0L) {
@@ -1344,26 +1295,35 @@ class GatewayService : Service() {
                 broadcastLog("RTP: $stats")
             }
         }
-        orchestrator = orch
-        orch.start()
-
-        sip.logListener = { msg -> broadcastLog("SIP: $msg") }
-        sip.onSmsRequest = { m -> onSmsSendRequest(m) }
         GsmCallManager.logCallback = { msg -> broadcastLog("AUDIO: $msg") }
         RootShell.statusCallback = { msg -> broadcastLog("ROOT: $msg") }
-        sip.onConnectionLost = { reconnect() }
+
+        val runtime = SipGatewayRuntimeFactory.create(
+            service = this,
+            server = cfgServer,
+            port = cfgPort,
+            username = cfgUser,
+            password = cfgPass,
+            localIp = localIp,
+            activeNetwork = activeNetwork,
+            orchestratorListener = orchListener,
+            logCallback = { msg -> broadcastLog(msg) },
+            onConnectionLost = { reconnect() }
+        )
+        createdRuntime = runtime
+        sipRuntime = runtime
 
         // Last check before anything binds a socket: if a newer bring-up has
         // started meanwhile, this client must not exist at all.
-        if (!current() || sipClient !== sip) {
+        if (!current() || sipRuntime !== runtime) {
             Log.w(TAG, "initSipClient: superseded before start (gen $gen) — discarding")
-            orch.stop()
+            runtime.stop()
             return
         }
 
         try {
-            sip.start()
-            broadcastLog("[v${BuildConfig.VERSION_NAME}] SIP client started, registering with $cfgServer:$cfgPort")
+            runtime.start()
+            broadcastLog("[v${BuildConfig.VERSION_NAME}/${runtime.stackName}] SIP client started, registering with $cfgServer:$cfgPort")
             broadcastStatus("STARTING", "Registering with $cfgServer")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start SIP client: ${e.message}", e)
@@ -1379,10 +1339,8 @@ class GatewayService : Service() {
         stopped = true
         onlineSince = 0L
         Log.i(TAG, "Stopping gateway")
-        orchestrator?.stop()
-        sipClient?.stop()
-        orchestrator = null
-        sipClient = null
+        sipRuntime?.stop()
+        sipRuntime = null
         releaseLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -1575,7 +1533,7 @@ class GatewayService : Service() {
             // comparing info to the literal "SIP registered", so every state
             // change carrying any other text — "GSM call ended", for one —
             // read as offline while the registration was perfectly alive.
-            putExtra("registered", sipClient?.registered == true)
+            putExtra("registered", sipRuntime?.isRegistered == true)
             putExtra("online_since", onlineSince)
             // When the bridge came up, so the UI can show elapsed time rather
             // than time-since-it-noticed.  It only learns of a call when a
