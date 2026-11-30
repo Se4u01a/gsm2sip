@@ -88,15 +88,28 @@
 
 ---
 
-## Этап 2 — Выделение `GsmAudioEngine` и подключение GSM-звука через PJMEDIA (`planned`)
+## Этап 2 — Выделение `GsmAudioEngine` и подключение GSM-звука через PJMEDIA
 
 ### 2.1. Выделение `GsmAudioEngine` из `RtpSession.kt` и проверка темпа вывода (`AudioTrack` / `playbackHeadPosition`)
-- **Статус:** `TODO`
-- **Зависимости:** приёмка Этапа 1 на Poco X3 NFC
+- **Статус:** `DONE`
+- **Зависимости:** подтверждение базового SIP-обмена Этапа 1 на устройстве
+- **Цель:** выделить весь проверенный GSM-аудиотракт (`AudioRecord`, `AudioTrack`, `RootPcm`, `RootPcmCapture`, HAL-параметры SM6150/Qualcomm/Exynos/Tensor, микшер, `appops RECORD_AUDIO`, переключение тихих/медленных источников, эхо/шумоподавление, soft limiter, dump_audio) в независимый модуль `app/src/pjsip/.../audio/` без изменения legacy `RtpSession.kt`, реализовать точное тактирование `AudioTrack` по беззнаковому 32-битному `playbackHeadPosition` с резервным переключением на wall-clock и дописыванием неполных записей, покрыть чистую DSP/pacing/HAL-логику детерминированными unit-тестами.
+- **Изменения:**
+  - `app/src/pjsip/java/com/callagent/gateway/pjsip/audio/GsmAudioDsp.kt`: чистые функции `pcmRms`, `softLimit`, `applyDownlinkGainAndLimit`, `applyFadeIn`, `applyUplinkGainAndClamp`, `monoToStereo`, `upsample8kTo16k`, `downsample16kTo8k`, `EchoNoiseGate`;
+  - `app/src/pjsip/java/com/callagent/gateway/pjsip/audio/PlaybackPacer.kt`: 64-битное разворачивание unsigned 32-bit `playbackHeadPosition`, удержание целевого запаса 40 мс ниже размера буфера трека, автоматический fallback на монотонный 20 мс wall-clock при замирании счётчика (100 мс) с обратным возвратом, `writeCompleteFrame` с завершением неполных записей и без busy-spin;
+  - `app/src/pjsip/java/com/callagent/gateway/pjsip/audio/AudioFramePipe.kt`: абстракция lock-free канала кадров 20 мс + `PjSipAudioFramePipe` поверх `PjSipNativeBridge` (`DirectByteBuffer`, без вызовов `pjlib`);
+  - `app/src/pjsip/java/com/callagent/gateway/pjsip/audio/AudioHalDrainParser.kt`: чистый парсер `dumpsys media.audio_flinger` для контроля освобождения `AUDIO_DEVICE_OUT_TELEPHONY_TX`;
+  - `app/src/pjsip/java/com/callagent/gateway/pjsip/audio/GsmAudioEngine.kt`: полный GSM-аудиодвижок с сериализацией `stop()` во время `initAudio()`, приоритетом `THREAD_PRIORITY_URGENT_AUDIO`, гарантией однократного `onAudioStopped()` и 10-секундной телеметрией;
+  - unit-тесты: `GsmAudioDspTest.kt` (10), `PlaybackPacerTest.kt` (6), `AudioHalDrainParserTest.kt` (5).
+- **Критерии приёмки:**
+  - legacy `RtpSession.kt` не изменён;
+  - `.\tools\Dev.ps1 check` проходит чисто;
+  - `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest` проходит на 100% (`56/56` pjsip + `34/34` legacy), 0 предупреждений в новых файлах.
 
-### 2.2. Подключение `GsmAudioEngine` к `GsmAudioPort` (8/16 кГц) и замер задержки / 30-минутный прогон
-- **Статус:** `TODO`
+### 2.2. Подключение `GsmAudioEngine` к `GsmAudioPort` (8/16 кГц), ожидание drain Qualcomm HAL и телеметрия
+- **Статус:** `IN_PROGRESS`
 - **Зависимости:** `2.1`
+- **Цель:** переключить `pjsip` flavor с заглушки 440 Гц на реальный двусторонний GSM↔SIP аудиотракт (`Stage1AudioMode.GSM_BRIDGE` по умолчанию, с сохранением диагностических режимов `tone`/`loopback`/`silence`), подключить `GsmAudioPort` 8/16 кГц в `PjSipEngine` без переоткрытия при hold/re-INVITE/смене кодека, реализовать в `PjCallOrchestrator` запуск/остановку `GsmAudioEngine`, ожидание drain `AUDIO_DEVICE_OUT_TELEPHONY_TX` до 18 с (независимо от `callGeneration`) для входящих GSM и исходящих SIP→GSM вызовов, передачу `setAgentMuted` и 10-секундную телеметрию (AudioTrack + `GsmAudioPort` + PJSIP `getStreamStat`).
 
 ---
 
