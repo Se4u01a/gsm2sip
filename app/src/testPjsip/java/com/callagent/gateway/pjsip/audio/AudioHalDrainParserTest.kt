@@ -1,5 +1,6 @@
 package com.callagent.gateway.pjsip.audio
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -77,5 +78,30 @@ class AudioHalDrainParserTest {
           Standby: no
     """.trimIndent()
     assertFalse(AudioHalDrainParser.isTelephonyTxReady(dump))
+  }
+
+  @Test
+  fun `describeTelephonyTxState summarizes empty, missing, and busy dumps cleanly`() {
+    assertEquals("dump=empty", AudioHalDrainParser.describeTelephonyTxState("  \n"))
+    assertEquals(
+      "blocks=0 (ready)",
+      AudioHalDrainParser.describeTelephonyTxState("Output devices: AUDIO_DEVICE_OUT_SPEAKER")
+    )
+
+    val busy = """
+      Output thread 0x7a56780000, name AudioOut_21:
+        Output devices: AUDIO_DEVICE_OUT_TELEPHONY_TX
+        Blocked in write: yes
+        Hal stream dump:
+          Standby: no
+    """.trimIndent()
+    val summary = AudioHalDrainParser.describeTelephonyTxState(busy)
+    assertTrue("Expected block count in '$summary'", summary.startsWith("blocks=1 "))
+    assertTrue("Expected Blocked in write in '$summary'", summary.contains("Blocked in write: yes"))
+    assertTrue("Expected Standby: no in '$summary'", summary.contains("Standby: no"))
+
+    val truncated = AudioHalDrainParser.describeTelephonyTxState(busy, maxChars = 40)
+    assertEquals(40, truncated.length)
+    assertTrue(truncated.endsWith("..."))
   }
 }

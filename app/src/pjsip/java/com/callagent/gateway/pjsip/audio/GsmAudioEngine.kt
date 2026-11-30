@@ -354,6 +354,21 @@ class GsmAudioEngine(
       if (!running.get()) return false
     }
 
+    // 2b. Wait for GsmCallManager's VolEnforce / batchMixerSetup pass so ALSA controls
+    //     (e.g. SM6150 'Voc Rec Config 2', 'Incall_Music Audio Mixer MultiMedia*') are
+    //     applied BEFORE AudioRecord/AudioTrack open and cannot clobber mixerCaptureCmd.
+    if (profile.mixerSetupCmd.isNotEmpty()) {
+      val waitStartNs = System.nanoTime()
+      val settled = GsmCallManager.awaitMixerSetup(MIXER_SETUP_WAIT_TIMEOUT_MS)
+      val waitedMs = (System.nanoTime() - waitStartNs) / 1_000_000L
+      if (!running.get()) return false
+      if (waitedMs >= 10L || !settled) {
+        Log.i(TAG, "Waited ${waitedMs}ms for GSM mixer setup (completed=$settled)")
+      }
+      // Re-assert HAL call_state=2 after route/mixer settle so the voice session stays active.
+      setHalCallState(2)
+    }
+
     // 3. Full root-PCM bypass (Exynos 9820 ABOX).
     profile.rootPcm?.let { route ->
       if (startRootPcm(route)) {
@@ -478,14 +493,76 @@ class GsmAudioEngine(
       routePlaybackToTelephonyTx(track)
     }
 
+    val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    val audioMode = am?.mode ?: -1
+    var musicVol = -1
+    var musicMax = -1
+    var musicMuted = false
+    if (am != null) {
+      try {
+        musicVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        musicMax = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        musicMuted = am.isStreamMute(AudioManager.STREAM_MUSIC)
+        if (profile.silenceLocalAudio && profile.playbackToTelephonyTx && musicMax > 0 && (musicVol == 0 || musicMuted)) {
+          val targetVol = (musicMax * profile.musicVolPercent / 100).coerceAtLeast(1)
+          am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+          am.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+          musicVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+          musicMuted = am.isStreamMute(AudioManager.STREAM_MUSIC)
+          Log.w(TAG, "STREAM_MUSIC was zero/muted during incall_music — raised to $musicVol/$musicMax")
+        }
+      } catch (e: Exception) {
+        Log.w(TAG, "STREAM_MUSIC volume check failed: ${e.message}")
+      }
+    }
+
     val grantedFrames = track.bufferSizeInFrames
     val grantedMs = grantedFrames * 1000L / portRate
     val minFrames = minPlayBuf / (2 * playbackChannels)
+    val safeGrantedFrames = grantedFrames.coerceAtLeast(portSamplesPerFrame * 2)
+    val effectiveStartThreshold = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      val initialThr = try {
+        track.startThresholdInFrames
+      } catch (_: Exception) {
+        safeGrantedFrames
+      }
+      if (!profile.playbackLowLatency && initialThr > minFrames) {
+        val desiredThr = minFrames.coerceIn(
+          portSamplesPerFrame * PlaybackPacer.LOW_LATENCY_TARGET_CHUNKS,
+          safeGrantedFrames
+        )
+        try {
+          track.startThresholdInFrames = desiredThr
+        } catch (e: Exception) {
+          Log.w(TAG, "setStartThresholdInFrames($desiredThr) failed: ${e.message}")
+        }
+      }
+      try {
+        track.startThresholdInFrames
+      } catch (_: Exception) {
+        initialThr
+      }
+    } else {
+      if (profile.playbackLowLatency) {
+        portSamplesPerFrame * PlaybackPacer.LOW_LATENCY_TARGET_CHUNKS
+      } else {
+        safeGrantedFrames
+      }
+    }
+
+    val targetFrames = PlaybackPacer.recommendedTargetFrames(
+      framesPerChunk = portSamplesPerFrame,
+      minBufferFrames = minFrames,
+      grantedBufferFrames = safeGrantedFrames,
+      startThresholdFrames = effectiveStartThreshold,
+      lowLatency = profile.playbackLowLatency
+    )
     val pacer = PlaybackPacer(
       sampleRateHz = portRate,
       framesPerChunk = portSamplesPerFrame,
-      trackBufferFrames = grantedFrames.coerceAtLeast(portSamplesPerFrame * 2),
-      targetBufferedFrames = portSamplesPerFrame * PLAYBACK_TARGET_FRAMES
+      trackBufferFrames = safeGrantedFrames,
+      targetBufferedFrames = targetFrames,
+      allowFullBufferTarget = !profile.playbackLowLatency
     )
 
     audioTrack = track
@@ -494,8 +571,9 @@ class GsmAudioEngine(
     Log.i(
       TAG,
       "AudioTrack ready: rate=${portRate}Hz ch=$playbackChannels minFrames=$minFrames " +
-        "grantedFrames=$grantedFrames (${grantedMs}ms) targetReserve=${pacer.targetBufferedFrames}f " +
-        "(${pacer.targetBufferedFrames * 1000 / portRate}ms) lowLat=${profile.playbackLowLatency}"
+        "grantedFrames=$grantedFrames (${grantedMs}ms) startThr=$effectiveStartThreshold " +
+        "targetReserve=${pacer.targetBufferedFrames}f (${pacer.targetBufferedFrames * 1000 / portRate}ms) " +
+        "lowLat=${profile.playbackLowLatency} mode=$audioMode musicVol=$musicVol/$musicMax(m=$musicMuted)"
     )
     return true
   }
@@ -559,8 +637,10 @@ class GsmAudioEngine(
     val pacer = playbackPacer ?: return
     val bytesPerFrame = 2 * playbackChannels
 
-    // Discard stale frames queued during the 500 ms route-settle window so latency starts fresh.
-    drainStaleDownlinkFrames(directBuf)
+    // Discard stale frames queued during the route/mixer settle window while keeping
+    // enough fresh frames to prefill the track up to its target reserve immediately.
+    val prefillKeep = (pacer.targetBufferedFrames / portSamplesPerFrame).coerceIn(2, 6)
+    drainStaleDownlinkFrames(directBuf, keepFrames = prefillKeep)
 
     try {
       track.play()
@@ -576,7 +656,8 @@ class GsmAudioEngine(
     }
     enableIncallMusicViaMixer()
 
-    var loggedFallback = false
+    var inFallback = false
+    var fallbackLogs = 0
 
     while (running.get()) {
       val head = try {
@@ -596,14 +677,26 @@ class GsmAudioEngine(
         }
 
         is PlaybackPacer.Decision.WriteNextFrame -> {
-          if (!loggedFallback && pacer.snapshot().mode == PlaybackPacer.PacingMode.CLOCK_FALLBACK) {
-            loggedFallback = true
-            val snap = pacer.snapshot()
-            Log.w(
-              TAG,
-              "AudioTrack playbackHeadPosition stalled at ${snap.unwrappedHeadFrames} " +
-                "(written=${snap.writtenFrames}); switched to 20 ms wall-clock pacing"
-            )
+          val snap = pacer.snapshot()
+          if (!inFallback && snap.mode == PlaybackPacer.PacingMode.CLOCK_FALLBACK) {
+            inFallback = true
+            if (fallbackLogs < MAX_FALLBACK_LOGS) {
+              fallbackLogs++
+              Log.w(
+                TAG,
+                "AudioTrack playbackHeadPosition stalled at ${snap.unwrappedHeadFrames} " +
+                  "(written=${snap.writtenFrames}); switched to 20 ms wall-clock pacing"
+              )
+            }
+          } else if (inFallback && snap.mode == PlaybackPacer.PacingMode.HEAD_TRACKED) {
+            inFallback = false
+            if (fallbackLogs <= MAX_FALLBACK_LOGS) {
+              Log.i(
+                TAG,
+                "AudioTrack playbackHeadPosition resumed at ${snap.unwrappedHeadFrames} " +
+                  "(written=${snap.writtenFrames})"
+              )
+            }
           }
 
           val pop = pipe.popDownlink(directBuf, portFrameBytes)
@@ -658,11 +751,11 @@ class GsmAudioEngine(
             }
           )
           if (!ok && running.get()) {
-            val snap = pacer.snapshot()
-            if (snap.writeErrors <= 5L || snap.writeErrors % 50L == 0L) {
+            val errSnap = pacer.snapshot()
+            if (errSnap.writeErrors <= 5L || errSnap.writeErrors % 50L == 0L) {
               Log.w(
                 TAG,
-                "AudioTrack write incomplete (errors=${snap.writeErrors}, timeouts=${snap.writeTimeouts})"
+                "AudioTrack write incomplete (errors=${errSnap.writeErrors}, timeouts=${errSnap.writeTimeouts})"
               )
             }
           }
@@ -712,9 +805,10 @@ class GsmAudioEngine(
     return monoBuf
   }
 
-  private fun drainStaleDownlinkFrames(directBuf: ByteBuffer) {
+  private fun drainStaleDownlinkFrames(directBuf: ByteBuffer, keepFrames: Int = 2) {
     var drained = 0
-    while (drained < MAX_PRE_START_DRAIN && pipe.getQueueStats().downlink.depthFrames > 2L) {
+    val keep = keepFrames.toLong().coerceAtLeast(2L)
+    while (drained < MAX_PRE_START_DRAIN && pipe.getQueueStats().downlink.depthFrames > keep) {
       val res = pipe.popDownlink(directBuf, portFrameBytes)
       if (!res.gotAudio) break
       drained++
@@ -1045,7 +1139,8 @@ class GsmAudioEngine(
 
     var tick = 0
     while (running.get()) {
-      if (!sleepQuiet(STATS_INTERVAL_MS) || !running.get()) break
+      val delayMs = if (tick == 0) FIRST_STATS_DELAY_MS else STATS_INTERVAL_MS
+      if (!sleepQuiet(delayMs) || !running.get()) break
       tick++
 
       if (tick <= 2 || tick % 3 == 0) {
@@ -1493,8 +1588,9 @@ class GsmAudioEngine(
   companion object {
     private const val TAG = "GsmAudioEngine"
     private const val TINYPCM_BIN = "/data/local/tmp/tinypcm"
-    private const val PLAYBACK_TARGET_FRAMES = 2 // 40 ms reserve in AudioTrack
     private const val MAX_PRE_START_DRAIN = 12
+    private const val MAX_FALLBACK_LOGS = 5
+    private const val MIXER_SETUP_WAIT_TIMEOUT_MS = 2_500L
     private const val FADE_IN_DURATION_MS = 5
     private const val ROOT_CAPTURE_ATTEMPTS = 3
     private const val ROOT_CAPTURE_SOURCE_ID = 999
@@ -1503,6 +1599,7 @@ class GsmAudioEngine(
     private const val RATE_MIN_PERCENT = 85L
     private const val SILENCE_RMS_THRESHOLD = 10
     private const val DEAD_AIR_LOG_INTERVAL_MS = 30_000L
+    private const val FIRST_STATS_DELAY_MS = 2_000L
     private const val STATS_INTERVAL_MS = 10_000L
     private const val JOIN_TIMEOUT_MS = 400L
     private const val INIT_WAIT_TIMEOUT_MS = 2_000L

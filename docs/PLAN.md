@@ -180,6 +180,24 @@
   - Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon` — PASS (`89/89` pjsip + `57/57` legacy, 0 предупреждений в новом/изменённом коде Stage 3);
   - legacy SIP/RTP исходники не изменены; `docs/RFC_MATRIX.md` отражает фактическое поведение кода и PJSIP 2.18.
 
+### 3.2. Полевой хотфикс звука SM6150: deep-buffer `PlaybackPacer`, синхронизация `batchMixerSetup` и диагностика HAL
+- **Статус:** `DONE`
+- **Зависимости:** `3.1`
+- **Цель:** устранить дефекты входящего GSM → SIP звука на Poco X3 NFC (`SM6150`, Android 15), подтверждённые по реальным дампам (`fccf730d`, `8c2ecf3a`) и `logcat` (`full.log`, `gsmae.log`):
+  1. Устранить голодание/замирание deep-buffer `AudioTrack` (`minFrames=648, grantedFrames=800, lowLat=false`), где `PlaybackPacer` держал цель `320f (40 ms)` ниже `minFrames` и `startThresholdInFrames`, вызывая `playbackHeadPosition stalled at 0` и циклы underrun на `incall_music_uplink`.
+  2. Устранить гонку между `GsmCallManager.VolEnforce` (`batchMixerSetup`: `Voc Rec Config = 2`, `Incall_Music MM1/2/5/9 = On`) и `GsmAudioEngine.initAudio()`, из-за которой на быстром входящем ответе `AudioRecord(VOICE_DOWNLINK)` открывался с `Voc Rec Config = 1` (`rawCapRMS=0..6`), `AudioTrack.play()` стартовал при `Incall_Music = Off`, а `VolEnforce` затем перетирал `mixerCaptureCmd`.
+  3. Добавить раннюю диагностику (`AUDIO:` на `t = 5 s`), логирование `AudioManager.mode`, `STREAM_MUSIC` (с защитой от нулевой/выключенной громкости для `incall_music`), `startThresholdInFrames` и 1-строчный срез блока `AUDIO_DEVICE_OUT_TELEPHONY_TX` при таймауте drain.
+- **Изменения:**
+  - `GsmCallManager.kt`: добавлен `mixerSetupLatch` + `awaitMixerSetup(timeoutMs)` для завершения `VolEnforce` / `batchMixerSetup` (со сбросом в `restoreAudio()`; поведение legacy не меняется).
+  - `PlaybackPacer.kt`: добавлены `allowFullBufferTarget` и `recommendedTargetFrames(...)` (для deep-buffer треков `target >= max(minFrames, startThreshold)` без голодания ниже периода HAL; для low-latency сохраняется запас 40 мс строго ниже размера буфера).
+  - `GsmAudioEngine.kt`: ожидание `GsmCallManager.awaitMixerSetup(2500 ms)` + повторное подтверждение `setHalCallState(2)` до открытия `AudioRecord`/`AudioTrack`; понижение `AudioTrack.startThresholdInFrames` до `minFrames` на API 31+ и расчёт `targetBufferedFrames` через `PlaybackPacer.recommendedTargetFrames`; сохранение достаточного числа свежих downlink-кадров при `drainStaleDownlinkFrames`; проверка и логирование `AudioManager.mode`, `STREAM_MUSIC` (с подъёмом из нуля/mute при `silenceLocalAudio && playbackToTelephonyTx`) и `startThr`; логирование возврата из `CLOCK_FALLBACK` в `HEAD_TRACKED`; первая строка `AUDIO:` на `t = 5 s` (далее каждые `10 s`).
+  - `AudioHalDrainParser.kt` + `PjCallOrchestrator.kt`: добавлен `describeTelephonyTxState(...)` для 1-строчной диагностики блока `AUDIO_DEVICE_OUT_TELEPHONY_TX` при таймауте drain.
+  - Unit-тесты: `PlaybackPacerTest.kt` (+2: `8/8`), `AudioHalDrainParserTest.kt` (+1: `6/6`).
+- **Критерии приёмки:**
+  - `.\tools\Dev.ps1 check` — PASS (`69` файлов, `2/2` host C++ теста);
+  - Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon` — PASS (`92/92` pjsip + `57/57` legacy, 0 предупреждений в новом/изменённом коде);
+  - legacy SIP/RTP исходники не изменены.
+
 ---
 
 ## Этап 4 — INI-конфигурация, безопасное перечитывание, файловые логи, удаление обычного GUI (`planned`)

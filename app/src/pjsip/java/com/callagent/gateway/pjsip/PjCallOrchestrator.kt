@@ -726,8 +726,9 @@ class PjCallOrchestrator(
             return@execute
           }
           if (System.nanoTime() >= deadlineNs) {
+            val detail = AudioHalDrainParser.describeTelephonyTxState(dump)
             dispatch {
-              emitLog("WARN: Audio HAL TELEPHONY_TX drain timed out after ${maxWaitMs}ms")
+              emitLog("WARN: Audio HAL TELEPHONY_TX drain timed out after ${maxWaitMs}ms ($detail)")
               markAudioReady(drainGen)
             }
             return@execute

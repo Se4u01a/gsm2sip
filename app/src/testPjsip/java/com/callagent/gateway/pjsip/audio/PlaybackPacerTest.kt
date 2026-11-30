@@ -56,6 +56,110 @@ class PlaybackPacerTest {
   }
 
   @Test
+  fun `recommendedTargetFrames sizes deep-buffer track at or above minFrames and startThreshold`() {
+    // SM6150 deep-buffer with API 31+ startThreshold lowered to minFrames (648)
+    assertEquals(
+      648,
+      PlaybackPacer.recommendedTargetFrames(
+        framesPerChunk = 160,
+        minBufferFrames = 648,
+        grantedBufferFrames = 800,
+        startThresholdFrames = 648,
+        lowLatency = false
+      )
+    )
+
+    // SM6150 deep-buffer with full-buffer startThreshold (800, e.g. API < 31)
+    assertEquals(
+      800,
+      PlaybackPacer.recommendedTargetFrames(
+        framesPerChunk = 160,
+        minBufferFrames = 648,
+        grantedBufferFrames = 800,
+        startThresholdFrames = 800,
+        lowLatency = false
+      )
+    )
+
+    // Very large deep buffer does not bloat target beyond minFrames/startThreshold
+    assertEquals(
+      648,
+      PlaybackPacer.recommendedTargetFrames(
+        framesPerChunk = 160,
+        minBufferFrames = 648,
+        grantedBufferFrames = 3200,
+        startThresholdFrames = 648,
+        lowLatency = false
+      )
+    )
+
+    // Low-latency tracks stay at 40 ms (2 chunks) strictly below grantedBufferFrames
+    assertEquals(
+      320,
+      PlaybackPacer.recommendedTargetFrames(
+        framesPerChunk = 160,
+        minBufferFrames = 160,
+        grantedBufferFrames = 480,
+        startThresholdFrames = 480,
+        lowLatency = true
+      )
+    )
+    assertEquals(
+      160,
+      PlaybackPacer.recommendedTargetFrames(
+        framesPerChunk = 160,
+        minBufferFrames = 160,
+        grantedBufferFrames = 320,
+        startThresholdFrames = 320,
+        lowLatency = true
+      )
+    )
+  }
+
+  @Test
+  fun `deep-buffer SM6150 pacer prefills past startThreshold and paces without stalling`() {
+    val target = PlaybackPacer.recommendedTargetFrames(
+      framesPerChunk = 160,
+      minBufferFrames = 648,
+      grantedBufferFrames = 800,
+      startThresholdFrames = 648,
+      lowLatency = false
+    )
+    val pacer = PlaybackPacer(
+      sampleRateHz = 8000,
+      framesPerChunk = 160,
+      trackBufferFrames = 800,
+      targetBufferedFrames = target,
+      allowFullBufferTarget = true
+    )
+    assertEquals(648, pacer.targetBufferedFrames)
+
+    // Prefill 5 chunks (800 frames >= startThreshold 648) immediately at t=0
+    for (i in 0 until 5) {
+      val expectedUnplayed = i * 160L
+      assertEquals(
+        PlaybackPacer.Decision.WriteNextFrame(expectedUnplayed),
+        pacer.poll(rawPlaybackHeadPosition = 0, nowNs = i * 500_000L)
+      )
+      pacer.recordFramesWritten(160)
+    }
+
+    // Now at 800 unplayed >= 648 -> Wait
+    val wait = pacer.poll(rawPlaybackHeadPosition = 0, nowNs = 5_000_000L)
+    assertTrue("Expected Wait at 800 unplayed, got $wait", wait is PlaybackPacer.Decision.Wait)
+
+    // Hardware starts immediately and advances by 160 frames (20 ms) -> unplayed = 640 < 648 -> Write
+    val nextWrite = pacer.poll(rawPlaybackHeadPosition = 160, nowNs = 25_000_000L)
+    assertEquals(PlaybackPacer.Decision.WriteNextFrame(640L), nextWrite)
+    pacer.recordFramesWritten(160)
+
+    val snap = pacer.snapshot()
+    assertEquals(PlaybackPacer.PacingMode.HEAD_TRACKED, snap.mode)
+    assertEquals(0L, snap.fallbackTransitions)
+    assertEquals(800L, snap.unplayedFrames)
+  }
+
+  @Test
   fun `unwraps unsigned 32-bit playbackHeadPosition cleanly across 0xFFFFFFFF wrap`() {
     val pacer = PlaybackPacer(
       sampleRateHz = 8000,

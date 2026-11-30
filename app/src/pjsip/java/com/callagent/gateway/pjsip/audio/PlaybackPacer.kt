@@ -6,14 +6,19 @@ package com.callagent.gateway.pjsip.audio
  *
  * Why this exists (Stage 2 requirement):
  * Unlike the legacy network-paced jitter buffer, PJSIP's downlink FrameQueue returns
- * immediately. Writing frames to AudioTrack without pacing fills AudioTrack's deep buffer
- * (e.g. 100 ms on SM6150) and adds constant latency, while write errors would busy-spin.
+ * immediately. Writing frames to AudioTrack without pacing can either add unnecessary
+ * latency on low-latency tracks or busy-spin on write errors. Conversely, holding a
+ * deep-buffer AudioTrack (e.g. SM6150 `incall_music_uplink`, `minFrames=648`,
+ * `grantedFrames=800`) below its `minBufferFrames` / `startThresholdInFrames` prevents
+ * AudioFlinger from starting playback (`playbackHeadPosition` stalls at 0) and causes
+ * repeated underruns.
  *
  * Strategy:
  * 1. Read AudioTrack's 32-bit `playbackHeadPosition` as **unsigned** and unwrap to 64-bit.
  * 2. Compute `unplayedFrames = writtenFrames - unwrappedHead`.
  * 3. Only pop & write the next 20 ms frame when `unplayedFrames < targetBufferedFrames`
- *    (default 40 ms = 2 frames, clamped below `trackBufferFrames`).
+ *    (default 40 ms = 2 frames on low-latency tracks; sized >= `minFrames`/`startThreshold`
+ *    on deep-buffer tracks via [recommendedTargetFrames]).
  * 4. Complete partial non-blocking writes instead of silently dropping frame remainders.
  * 5. Always sleep briefly when full, stalled, or on write error (zero busy-spin).
  * 6. If `playbackHeadPosition` stalls on a quirky HAL (no advance for >= [headStallFallbackMs]
@@ -27,7 +32,8 @@ class PlaybackPacer(
   targetBufferedFrames: Int = framesPerChunk * 2, // 40 ms reserve
   private val headStallFallbackMs: Long = DEFAULT_HEAD_STALL_FALLBACK_MS,
   private val minIdleSleepMs: Long = DEFAULT_MIN_IDLE_SLEEP_MS,
-  private val errorPauseMs: Long = DEFAULT_ERROR_PAUSE_MS
+  private val errorPauseMs: Long = DEFAULT_ERROR_PAUSE_MS,
+  allowFullBufferTarget: Boolean = false
 ) {
 
   enum class PacingMode {
@@ -63,7 +69,8 @@ class PlaybackPacer(
   val targetBufferedFrames: Int = computeEffectiveTarget(
     requestedTarget = targetBufferedFrames,
     framesPerChunk = framesPerChunk,
-    trackBufferFrames = trackBufferFrames
+    trackBufferFrames = trackBufferFrames,
+    allowFullBufferTarget = allowFullBufferTarget
   )
 
   private val frameDurationNs: Long =
@@ -248,17 +255,64 @@ class PlaybackPacer(
     const val DEFAULT_ERROR_PAUSE_MS = 10L
     const val MAX_WAIT_SLICE_MS = 8L
     const val WRITE_COMPLETE_DEADLINE_MS = 40L
+    const val LOW_LATENCY_TARGET_CHUNKS = 2
+
+    /**
+     * Compute the recommended [targetBufferedFrames] for an AudioTrack.
+     *
+     * - Low-latency tracks target a tight 2-frame (40 ms) reserve strictly below
+     *   [grantedBufferFrames].
+     * - Deep-buffer tracks (`lowLatency = false`, e.g. SM6150 `incall_music_uplink` with
+     *   `minFrames = 648`, `grantedFrames = 800`) must stay buffered at or above both
+     *   [minBufferFrames] and [startThresholdFrames] (capped at [grantedBufferFrames])
+     *   so AudioFlinger starts immediately and never underruns below the HAL period.
+     */
+    fun recommendedTargetFrames(
+      framesPerChunk: Int,
+      minBufferFrames: Int,
+      grantedBufferFrames: Int,
+      startThresholdFrames: Int,
+      lowLatency: Boolean
+    ): Int {
+      val chunk = framesPerChunk.coerceAtLeast(1)
+      val granted = grantedBufferFrames.coerceAtLeast(chunk)
+      val baseTarget = chunk * LOW_LATENCY_TARGET_CHUNKS
+      if (lowLatency) {
+        return computeEffectiveTarget(
+          requestedTarget = baseTarget,
+          framesPerChunk = chunk,
+          trackBufferFrames = granted,
+          allowFullBufferTarget = false
+        )
+      }
+      val deepTarget = maxOf(
+        baseTarget,
+        minBufferFrames.coerceAtLeast(0),
+        startThresholdFrames.coerceAtLeast(0)
+      )
+      return computeEffectiveTarget(
+        requestedTarget = deepTarget,
+        framesPerChunk = chunk,
+        trackBufferFrames = granted,
+        allowFullBufferTarget = true
+      )
+    }
 
     internal fun computeEffectiveTarget(
       requestedTarget: Int,
       framesPerChunk: Int,
-      trackBufferFrames: Int
+      trackBufferFrames: Int,
+      allowFullBufferTarget: Boolean = false
     ): Int {
       val minTarget = framesPerChunk.coerceAtLeast(1)
-      if (trackBufferFrames <= framesPerChunk) {
+      val granted = trackBufferFrames.coerceAtLeast(minTarget)
+      if (allowFullBufferTarget) {
+        return requestedTarget.coerceIn(minTarget, granted)
+      }
+      if (granted <= minTarget) {
         return minTarget
       }
-      val maxSafeTarget = (trackBufferFrames - framesPerChunk).coerceAtLeast(minTarget)
+      val maxSafeTarget = (granted - minTarget).coerceAtLeast(minTarget)
       return requestedTarget.coerceIn(minTarget, maxSafeTarget)
     }
   }

@@ -19,6 +19,8 @@ import android.telephony.TelephonyManager
 import android.util.Log
 import com.callagent.gateway.DeviceProfile
 import com.callagent.gateway.RootShell
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * GSM call manager: answers/makes/hangs up GSM calls, tracks state.
@@ -630,6 +632,25 @@ object GsmCallManager {
     /** Run mixer discovery once on first audio bridge setup. */
     @Volatile private var discoveryDone = false
 
+    /** Latches completion of the latest VolEnforce / batchMixerSetup pass. */
+    @Volatile private var mixerSetupLatch: CountDownLatch? = null
+
+    /**
+     * Wait until the latest [configureAudioBridge] VolEnforce pass (including
+     * [batchMixerSetup]) has completed, or up to [timeoutMs].
+     * Returns true if no setup is pending or it finished before the timeout.
+     */
+    fun awaitMixerSetup(timeoutMs: Long): Boolean {
+        val latch = mixerSetupLatch ?: return true
+        if (timeoutMs <= 0L) return latch.count == 0L
+        return try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
     private fun runMixerDiscovery() {
         if (discoveryDone) return
         discoveryDone = true
@@ -698,12 +719,18 @@ object GsmCallManager {
                     enforceVolumes(am)
 
                     // Delay mixer/volume setup until speaker route change settles.
+                    val latch = CountDownLatch(1)
+                    mixerSetupLatch?.countDown()
+                    mixerSetupLatch = latch
                     Thread({
                         try {
                             Thread.sleep(profile.routeChangeDelayMs)
                             enforceVolumes(am)
                             batchMixerSetup()
-                        } catch (_: Exception) {}
+                        } catch (_: Exception) {
+                        } finally {
+                            latch.countDown()
+                        }
                     }, "VolEnforce").start()
 
                     // Samsung Exynos re-route dance REMOVED (v2.8.39):
@@ -814,6 +841,8 @@ object GsmCallManager {
 
     /** Restore audio state when call ends */
     private fun restoreAudio() {
+        mixerSetupLatch?.countDown()
+        mixerSetupLatch = null
         // The mixer restore is a root shell round trip, and this runs on the
         // main thread: onCallRemoved is an InCallService callback.  Setup
         // already does its su work on a thread of its own; teardown did not,
