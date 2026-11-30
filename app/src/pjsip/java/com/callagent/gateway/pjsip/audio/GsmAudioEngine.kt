@@ -43,12 +43,20 @@ import kotlin.math.pow
  *    with automatic wall-clock fallback, partial write completion, and zero busy-spin).
  *  - [Listener.onAudioStopped] is guaranteed to be invoked **exactly once** per `start()`.
  */
+/** Testable lifecycle boundary for per-call GSM audio sessions. */
+interface GsmAudioSession {
+  var listener: GsmAudioEngine.Listener?
+  var agentMuted: Boolean
+  fun start(): Boolean
+  fun stop()
+}
+
 class GsmAudioEngine(
   private val context: Context,
   private val pipe: AudioFramePipe,
   private val profile: DeviceProfile = GsmCallManager.profile,
   private val streamStatProvider: (() -> String?)? = null
-) {
+) : GsmAudioSession {
 
   interface Listener {
     fun onAudioStarted() {}
@@ -58,10 +66,10 @@ class GsmAudioEngine(
   }
 
   @Volatile
-  var listener: Listener? = null
+  override var listener: Listener? = null
 
   @Volatile
-  var agentMuted: Boolean = false
+  override var agentMuted: Boolean = false
 
   private val running = AtomicBoolean(false)
   private val stopped = AtomicBoolean(false)
@@ -146,7 +154,7 @@ class GsmAudioEngine(
    *
    * Must be called off the main thread and off PJSIP's `sip-control` thread.
    */
-  fun start(): Boolean {
+  override fun start(): Boolean {
     if (stopped.get()) {
       Log.i(TAG, "GsmAudioEngine.start() skipped: already stopped")
       initFinished.countDown()
@@ -212,7 +220,7 @@ class GsmAudioEngine(
    * Safe to call multiple times or from any thread (including concurrently with [start]).
    * Guarantees [Listener.onAudioStopped] fires exactly once AFTER hardware resources are released.
    */
-  fun stop() {
+  override fun stop() {
     stopped.set(true)
     val wasRunning = running.getAndSet(false)
 

@@ -39,4 +39,10 @@ interface SipEngine {
   fun answer(handle: SipCallHandle)
   fun reject(handle: SipCallHandle, statusCode: Int, reason: String = "")
   fun hangup(handle: SipCallHandle, statusCode: Int = 0, reason: String = "")
+
+  /**
+   * Optional compact RTP/RTCP/jitter-buffer summary for periodic call diagnostics.
+   * Must be safe to call from background diagnostics threads without deadlocking.
+   */
+  fun getCallStreamStatSummary(handle: SipCallHandle): String? = null
 }

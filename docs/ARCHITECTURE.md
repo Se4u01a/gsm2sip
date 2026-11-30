@@ -22,23 +22,23 @@
 - `app/src/main/java/com/callagent/gateway/sip/` — legacy SIP/SDP-стек (`SipClient`, `SipCall`, `SipMessage`, `SipAuth`, `SipTransport`) и `bridge/CallOrchestrator.kt`. **Не изменяются и не удаляются до Этапа 5** (подключаются только через `app/src/legacy/.../SipGatewayRuntimeFactory.kt`).
 - `magisk/` — Magisk-модуль (`priv-app`, разрешения, `tinymix`, `tinycap`, `tinypcm`). Состав не меняется.
 
-### Реализованные слои PJSIP 2.18 (Этап 1) и дальнейшие слои (`planned` Этап 2)
+### Реализованные слои PJSIP 2.18 (Этапы 1–2)
 Зависимости направлены к доменным/протокольным правилам; `org.pjsip.*` изолирован в адаптере `app/src/pjsip/`:
 
 | Слой | Расположение | Ответственность |
 |---|---|---|
 | Домен / контракты SIP | `app/src/main/java/com/callagent/gateway/sip/engine/` | `SipEngine`, `SipModels`, `SipGatewayRuntime`, `SipConfigValidator`, `SipHeaderParser`, `RegistrationBackoffPolicy`, `DtmfTimestampTracker`, `CallMediaReadinessTracker`. Без зависимостей на `org.pjsip.*` и Android SDK. |
-| PJSIP адаптер (Android) | `app/src/pjsip/` | `Gsm2SipJni` (`org.pjsip.gsm2sip`), `PjSipNativeBridge`, `PjSipEngine` (поток `sip-control`, PJSUA2 `Endpoint`/`Account`/`Call`, явный `delete()`, Этап 1 тон/эхо/тишина), `PjCallOrchestrator`, `SipGatewayRuntimeFactory`. Включается только в Gradle flavor `pjsip`. |
+| PJSIP адаптер (Android) | `app/src/pjsip/` | `Gsm2SipJni` (`org.pjsip.gsm2sip`), `PjSipNativeBridge`, `PjSipEngine` (поток `sip-control`, PJSUA2 `Endpoint`/`Account`/`Call`, явный `delete()`, привязка `GsmAudioPort` 8/16 кГц с сохранением частоты через hold/re-INVITE, `getCallStreamStatSummary`), `PjCallOrchestrator` (управление `GsmAudioSession`, ожидание Qualcomm HAL drain независимо от `callGeneration`), `SipGatewayRuntimeFactory`. Включается только в Gradle flavor `pjsip`. |
 | Legacy адаптер (Android) | `app/src/legacy/` | `SipGatewayRuntimeFactory` — оборачивает нетронутые `SipClient` + `CallOrchestrator` + `StunClient` для отката. Включается только в Gradle flavor `legacy`. |
 | Нативный C++-слой | `native/src/` | Lock-free SPSC `FrameQueue`, `GsmAudioPort` (`pjmedia_port` + `pj::AudioMedia`), `SipFilterPolicy` + `pjsip_module` (`PJSIP_MOD_PRIORITY_TSX_LAYER - 1`), JNI-функции (`gsm2sip_jni.cpp`). Линкуется в единую `libpjsua2.so`. |
-| GSM-аудио | `GsmAudioEngine` (`planned` 2.1) | Выделенный из `RtpSession.kt` аудиотракт GSM (`AudioRecord`/`AudioTrack`/root PCM/микшер), обмен кадрами 20 мс через `DirectByteBuffer` без вызовов `pjlib`. |
+| GSM-аудио | `app/src/pjsip/.../pjsip/audio/` | `GsmAudioEngine` (`GsmAudioSession`), `PlaybackPacer` (unsigned 32-bit `playbackHeadPosition` + wall-clock fallback + дописывание partial writes), `GsmAudioDsp` (чистый DSP/эхо-шумоподавление/soft-limiter/ресемплинг), `AudioFramePipe` (`PjSipAudioFramePipe` через `DirectByteBuffer`, 0 вызовов `pjlib`), `AudioHalDrainParser` (`dumpsys media.audio_flinger`). |
 
 ---
 
 ## 3. Потоки данных и точки интеграции
 
 - **Управление SIP:** один выделенный поток `sip-control`, зарегистрированный через `Endpoint.libRegisterThread`. PJSIP callbacks не блокируются и не выполняют root-команды; синхронно выполняются только требуемые библиотекой решения (создание `Call`, `603` на `REFER`, отклонение `Replaces`). Удаление `Call` (`delete()`) всегда переносится на `sip-control`.
-- **Аудиопоток (Этап 1 — тон/эхо/тишина; GSM-аудио подключается на Этапе 2):** PJMEDIA conference bridge (16 кГц, тактирование null-устройством, `sndAutoCloseTime=-1`) ↔ C++ `GsmAudioPort` ↔ две lock-free SPSC `FrameQueue` (uplink/downlink) ↔ `DirectByteBuffer` JNI ↔ Kotlin аудиопотоки (`planned` 2.2). Медиапоток PJSIP **никогда** не вызывает Java/JNI.
+- **Аудиопоток (Этап 2 — `GSM_BRIDGE` по умолчанию):** PJMEDIA conference bridge (16 кГц, тактирование null-устройством, `sndAutoCloseTime=-1`) ↔ C++ `GsmAudioPort` (8 или 16 кГц, фиксируется на первом активном медиа вызова и не меняется при hold/re-INVITE) ↔ две lock-free SPSC `FrameQueue` (uplink/downlink) ↔ `DirectByteBuffer` JNI (`PjSipAudioFramePipe`) ↔ `GsmAudioEngine` (`GSM-Play` с `PlaybackPacer` и `GSM-Capt` на `THREAD_PRIORITY_URGENT_AUDIO`, `GSM-Diag` раз в 10 с). Медиапоток PJSIP **никогда** не вызывает Java/JNI, а аудиопотоки Kotlin **никогда** не вызывают `pjlib`/PJSUA2.
 - **Фильтрация входящего SIP:** `pjsip_module` (`native/src/sip_filter.cpp`) с приоритетом `PJSIP_MOD_PRIORITY_TSX_LAYER - 1`, регистрируемый до создания транспортов (плюс `use_compact_form = PJ_TRUE`):
   - чужой IP + не `ACK` → stateless `403 Forbidden`;
   - чужой IP + `ACK` → молчаливое поглощение;

@@ -12,9 +12,11 @@ Bridges Android phone to any SIP server as GSM Gateway
 |--------|-----------------|----------|
 | <img src="screen1.png" width="300"> | <img src="screen2.png" width="300"> | <img src="screen3.png" width="300"> |
 
-## PJSIP 2.18 Migration (Stage 1 + Review R1 Complete, `v1.5.0-pjsip.1`)
+## PJSIP 2.18 Migration (Stages 1 & 2 Complete — GSM↔SIP Audio Bridge Ready)
 
-Stage 1 of migrating the SIP/RTP stack to **PJSIP 2.18** (`bd4a7189`) is implemented while keeping the legacy stack untouched for rollback via Gradle product flavors (`pjsip` vs `legacy` — only one SIP stack per APK):
+Stages 1 and 2 of migrating the SIP/RTP stack to **PJSIP 2.18** (`bd4a7189`) are implemented while keeping the legacy stack untouched for rollback via Gradle product flavors (`pjsip` vs `legacy` — only one SIP stack per APK):
+
+- **Default `pjsip` audio mode:** full bidirectional GSM↔SIP audio (`GsmAudioEngine` + `PlaybackPacer` ↔ PJSIP `GsmAudioPort` 8/16 kHz, Qualcomm HAL drain wait, 10-second telemetry). Diagnostic Stage 1 modes (`tone`, `loopback`, `silence`) remain selectable via `stage1_audio_mode` preference.
 
 - **Подробная инструкция по сборке под телефон и установке через Magisk:** см. раздел [Build](#build).
 - **Project docs:** see `docs/STATUS.md`, `docs/PLAN.md`, `docs/ARCHITECTURE.md`, `docs/TESTING.md`, and `docs/JOURNAL.md`.

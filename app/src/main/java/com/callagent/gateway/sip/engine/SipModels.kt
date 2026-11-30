@@ -5,8 +5,16 @@ package com.callagent.gateway.sip.engine
  * Free of any Android SDK or PJSUA2 types.
  */
 enum class Stage1AudioMode {
+  /** Production Stage 2+ mode: full bidirectional GSM <-> PJSIP GsmAudioPort bridge. */
+  GSM_BRIDGE,
+
+  /** Diagnostic mode: empty GsmAudioPort queues (pure encoded silence). */
   SILENCE,
+
+  /** Diagnostic Stage 1 mode: 440 Hz tone generator on PJSIP conference bridge. */
   TONE,
+
+  /** Diagnostic Stage 1 mode: RTP audio loopback on PJSIP conference bridge. */
   LOOPBACK
 }
 
@@ -23,7 +31,7 @@ data class SipConfig(
   val srtpEnabled: Boolean = false,
   val stunEnabled: Boolean = false,
   val smsForwardSip: Boolean = false,
-  val stage1AudioMode: Stage1AudioMode = Stage1AudioMode.TONE
+  val stage1AudioMode: Stage1AudioMode = Stage1AudioMode.GSM_BRIDGE
 )
 
 data class SipCallHandle(

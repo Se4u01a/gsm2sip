@@ -2,10 +2,10 @@ package com.callagent.gateway.service
 
 import android.content.Context
 import android.net.Network
-import com.callagent.gateway.sip.engine.BridgeListener
-import com.callagent.gateway.sip.engine.BridgeState
 import com.callagent.gateway.pjsip.PjCallOrchestrator
 import com.callagent.gateway.pjsip.PjSipEngine
+import com.callagent.gateway.sip.engine.BridgeListener
+import com.callagent.gateway.sip.engine.BridgeState
 import com.callagent.gateway.sip.engine.SipConfig
 import com.callagent.gateway.sip.engine.SipGatewayRuntime
 import com.callagent.gateway.sip.engine.Stage1AudioMode
@@ -32,10 +32,11 @@ object SipGatewayRuntimeFactory {
     @Suppress("UNUSED_PARAMETER") onConnectionLost: () -> Unit
   ): SipGatewayRuntime {
     val prefs = service.getSharedPreferences("gateway", Context.MODE_PRIVATE)
-    val stage1Mode = when (prefs.getString("stage1_audio_mode", "tone")?.lowercase()) {
+    val audioMode = when (prefs.getString("stage1_audio_mode", "gsm")?.lowercase()) {
       "silence" -> Stage1AudioMode.SILENCE
       "loopback" -> Stage1AudioMode.LOOPBACK
-      else -> Stage1AudioMode.TONE
+      "tone" -> Stage1AudioMode.TONE
+      else -> Stage1AudioMode.GSM_BRIDGE
     }
 
     val config = SipConfig(
@@ -51,15 +52,15 @@ object SipGatewayRuntimeFactory {
       srtpEnabled = prefs.getBoolean("srtp_enabled", false),
       stunEnabled = prefs.getBoolean("use_stun", false),
       smsForwardSip = prefs.getBoolean("sms_forward_sip", false),
-      stage1AudioMode = stage1Mode
+      stage1AudioMode = audioMode
     )
 
     val engine = PjSipEngine()
-    val orchestrator = PjCallOrchestrator(service, engine)
+    val orchestrator = PjCallOrchestrator(service, engine, audioMode = audioMode)
     orchestrator.listener = orchestratorListener
     orchestrator.logListener = { msg -> logCallback("SIP: $msg") }
 
-    logCallback("Stack: PJSIP 2.18 (localIp=$localIp, stage1Audio=$stage1Mode)")
+    logCallback("Stack: PJSIP 2.18 (localIp=$localIp, audioMode=$audioMode)")
 
     return object : SipGatewayRuntime {
       override val stackName: String = "pjsip-2.18"

@@ -60,7 +60,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * PJSIP 2.18 (PJSUA2) implementation of [SipEngine] — Stage 1 prototype.
+ * PJSIP 2.18 (PJSUA2) implementation of [SipEngine] (Stage 2 GSM audio bridge).
  *
  * Strict architectural invariants:
  *  - Every PJSUA2 API call from Kotlin executes on the single dedicated `sip-control` thread
@@ -72,8 +72,9 @@ import java.util.concurrent.atomic.AtomicLong
  *    Allow stripping / compact SIP form) is installed BEFORE transports are created.
  *  - MVP codecs only: PCMA (255), PCMU (250), G722 (245); all others priority 0.
  *  - No TLS, no SRTP, no STUN, no video, no text (`textCount = 0`).
- *  - Stage 1 audio mode (before Stage 2 GSM audio wiring): plays a soft 440 Hz tone, loopback,
- *    or empty-queue silence via `GsmAudioPort` over the PJSIP conference bridge.
+ *  - Default audio mode ([Stage1AudioMode.GSM_BRIDGE]) binds each call to a persistent native
+ *    `GsmAudioPort` (8 kHz or 16 kHz) locked for the lifetime of the call across hold/re-INVITE;
+ *    diagnostic modes (`TONE`, `LOOPBACK`, `SILENCE`) remain available via config.
  */
 class PjSipEngine : SipEngine {
 
@@ -346,6 +347,40 @@ class PjSipEngine : SipEngine {
     }
   }
 
+  override fun getCallStreamStatSummary(handle: SipCallHandle): String? {
+    if (!started.get() || stopping.get()) return null
+    val future = submitOnControl(Callable<String?> {
+      ensureThreadRegistered()
+      val call = activeCalls[handle.callId] ?: return@Callable null
+      if (call.generation != handle.generation) return@Callable null
+      val medIdx = call.currentActiveMediaIdx()
+      if (medIdx < 0) return@Callable null
+      val stat = call.getStreamStat(medIdx.toLong())
+      try {
+        val rx = stat.rtcp?.rxStat
+        val tx = stat.rtcp?.txStat
+        val jb = stat.jbuf
+        val rxPkt = rx?.pkt ?: 0L
+        val txPkt = tx?.pkt ?: 0L
+        val rxLoss = rx?.loss ?: 0L
+        val jitMs = (rx?.jitterUsec?.mean ?: 0) / 1000
+        val jbSize = jb?.size ?: 0L
+        val jbAvgMs = jb?.avgDelayMsec ?: 0L
+        "rtp(rx=${rxPkt} tx=${txPkt} loss=${rxLoss} jit=${jitMs}ms jb=${jbSize}f/${jbAvgMs}ms)"
+      } finally {
+        try {
+          stat.delete()
+        } catch (_: Exception) {
+        }
+      }
+    }) ?: return null
+    return try {
+      future.get(STAT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    } catch (_: Exception) {
+      null
+    }
+  }
+
   // ── Control-thread lifecycle ────────────────────────────────────────
 
   private fun startOnControlThread(cfg: SipConfig) {
@@ -410,19 +445,21 @@ class PjSipEngine : SipEngine {
       throw IllegalStateException("nativeCreateAudioPorts failed with status $portRc")
     }
 
-    // Persistent 440 Hz tone generator for Stage 1 testing (no GSM audio yet).
-    val tg = ToneGenerator()
-    toneGenerator = tg
-    tg.createToneGenerator(16000L, 1L)
-    val td = ToneDesc()
-    td.freq1 = 440.toShort()
-    td.freq2 = 0.toShort()
-    td.on_msec = 1000.toShort()
-    td.off_msec = 0.toShort()
-    td.volume = 3000.toShort()
-    val tones = ToneDescVector()
-    tones.add(td)
-    tg.play(tones, true)
+    // Optional 440 Hz tone generator (only allocated in diagnostic TONE mode).
+    if (cfg.stage1AudioMode == Stage1AudioMode.TONE) {
+      val tg = ToneGenerator()
+      toneGenerator = tg
+      tg.createToneGenerator(16000L, 1L)
+      val td = ToneDesc()
+      td.freq1 = 440.toShort()
+      td.freq2 = 0.toShort()
+      td.on_msec = 1000.toShort()
+      td.off_msec = 0.toShort()
+      td.volume = 3000.toShort()
+      val tones = ToneDescVector()
+      tones.add(td)
+      tg.play(tones, true)
+    }
 
     val accCfg = buildAccountConfig(cfg)
     val acc = GatewayAccount()
@@ -431,7 +468,7 @@ class PjSipEngine : SipEngine {
     acc.create(accCfg)
     emitLog(
       "PJSIP 2.18 started: localPort=${cfg.localPort} (UDP+TCP), " +
-        "server=${cfg.server}:${cfg.port}, stage1Audio=${cfg.stage1AudioMode}"
+        "server=${cfg.server}:${cfg.port}, audioMode=${cfg.stage1AudioMode}"
     )
   }
 
@@ -441,7 +478,7 @@ class PjSipEngine : SipEngine {
 
     for ((_, call) in activeCalls) {
       try {
-        call.disconnectStage1Audio()
+        call.disconnectCallAudio()
       } catch (_: Exception) {
       }
       try {
@@ -719,10 +756,13 @@ class PjSipEngine : SipEngine {
 
     @Volatile
     var boundCallId: Int = callId
-    private val stage1AudioLock = Any()
-    private var connectedStage1Slot: Int = -1
-    private var connectedStage1Rate: Int = 16000
-    private var connectedStage1Media: AudioMedia? = null
+    private val audioLock = Any()
+    private var connectedSlot: Int = -1
+    private var boundPortRate: Int = 0
+    private var activeMediaIdx: Int = -1
+    private var connectedMedia: AudioMedia? = null
+
+    fun currentActiveMediaIdx(): Int = synchronized(audioLock) { activeMediaIdx }
 
     override fun onCallState(prm: OnCallStateParam) {
       val ci: CallInfo = try {
@@ -756,7 +796,7 @@ class PjSipEngine : SipEngine {
         executeOnControl {
           ensureThreadRegistered()
           if (activeCalls.remove(id, this@GatewayCall)) {
-            disconnectStage1Audio()
+            disconnectCallAudio()
           }
           safeDeleteCall(this@GatewayCall)
         }
@@ -790,10 +830,11 @@ class PjSipEngine : SipEngine {
             val codecName = si.codecName ?: "unknown"
             val clockRate = si.codecClockRate.toInt().let { if (it > 0) it else 8000 }
 
-            connectStage1Audio(am, slot, clockRate)
+            val reportedRate = connectCallAudio(am, slot, i, clockRate)
             activeAudioFound = true
-            emitLog("Media ACTIVE callId=$id slot=$slot codec=$codecName/${clockRate}Hz")
-            listener?.onCallMediaActive(handle, slot, codecName, clockRate)
+            emitLog("Media ACTIVE callId=$id slot=$slot codec=$codecName/${clockRate}Hz portRate=${reportedRate}Hz")
+            listener?.onCallMediaActive(handle, slot, codecName, reportedRate)
+            break
           } catch (e: Exception) {
             Log.w(TAG, "Failed connecting audio media idx=$i: ${e.message}")
           }
@@ -801,7 +842,7 @@ class PjSipEngine : SipEngine {
       }
 
       if (!activeAudioFound) {
-        disconnectStage1Audio()
+        disconnectCallAudio()
         listener?.onCallMediaInactive(handle)
       }
     }
@@ -842,56 +883,85 @@ class PjSipEngine : SipEngine {
       prm.reason = "Decline"
     }
 
-    private fun connectStage1Audio(am: AudioMedia, slot: Int, clockRateHz: Int) {
-      synchronized(stage1AudioLock) {
+    private fun connectCallAudio(am: AudioMedia, slot: Int, mediaIdx: Int, clockRateHz: Int): Int {
+      synchronized(audioLock) {
+        val normalizedRate = if (clockRateHz == 8000) 8000 else 16000
         if (stopping.get()) {
           try {
             am.delete()
           } catch (_: Exception) {
           }
-          return
+          return if (boundPortRate > 0) boundPortRate else normalizedRate
         }
-        val mode = activeConfig?.stage1AudioMode ?: Stage1AudioMode.TONE
-        disconnectStage1AudioLocked()
-        connectedStage1Slot = slot
-        connectedStage1Rate = if (clockRateHz == 8000) 8000 else 16000
+        val mode = activeConfig?.stage1AudioMode ?: Stage1AudioMode.GSM_BRIDGE
 
         when (mode) {
-          Stage1AudioMode.TONE -> {
-            toneGenerator?.startTransmit(am)
-            connectedStage1Media = am
-          }
-
-          Stage1AudioMode.LOOPBACK -> {
-            am.startTransmit(am)
-            connectedStage1Media = am
-          }
-
+          Stage1AudioMode.GSM_BRIDGE,
           Stage1AudioMode.SILENCE -> {
             try {
               am.delete()
             } catch (_: Exception) {
             }
-            PjSipNativeBridge.resetAudioSession(connectedStage1Rate, generation.toInt(), true)
-            PjSipNativeBridge.connectAudioPortToCall(connectedStage1Rate, slot)
+            if (boundPortRate == 0) {
+              // Lock the GsmAudioPort rate on the first active media event for this call.
+              // Hold/resume/re-INVITE/codec changes keep this port rate and let PJMEDIA resample.
+              boundPortRate = normalizedRate
+              PjSipNativeBridge.resetAudioSession(boundPortRate, generation.toInt(), true)
+            }
+            if (connectedSlot != slot) {
+              if (connectedSlot >= 0) {
+                try {
+                  PjSipNativeBridge.disconnectAudioPortFromCall(boundPortRate, connectedSlot)
+                } catch (_: Exception) {
+                }
+              }
+              PjSipNativeBridge.connectAudioPortToCall(boundPortRate, slot)
+              connectedSlot = slot
+            }
+            activeMediaIdx = mediaIdx
+            return boundPortRate
+          }
+
+          Stage1AudioMode.TONE -> {
+            disconnectCallAudioLocked()
+            connectedSlot = slot
+            activeMediaIdx = mediaIdx
+            boundPortRate = normalizedRate
+            toneGenerator?.startTransmit(am)
+            connectedMedia = am
+            return normalizedRate
+          }
+
+          Stage1AudioMode.LOOPBACK -> {
+            disconnectCallAudioLocked()
+            connectedSlot = slot
+            activeMediaIdx = mediaIdx
+            boundPortRate = normalizedRate
+            am.startTransmit(am)
+            connectedMedia = am
+            return normalizedRate
           }
         }
       }
     }
 
-    fun disconnectStage1Audio() {
-      synchronized(stage1AudioLock) {
-        disconnectStage1AudioLocked()
+    fun disconnectCallAudio() {
+      synchronized(audioLock) {
+        disconnectCallAudioLocked()
       }
     }
 
-    private fun disconnectStage1AudioLocked() {
-      val slot = connectedStage1Slot
-      val media = connectedStage1Media
-      if (slot < 0 && media == null) return
-      connectedStage1Slot = -1
-      connectedStage1Media = null
-      val mode = activeConfig?.stage1AudioMode ?: Stage1AudioMode.TONE
+    private fun disconnectCallAudioLocked() {
+      val slot = connectedSlot
+      val media = connectedMedia
+      if (slot < 0 && media == null) {
+        activeMediaIdx = -1
+        return
+      }
+      connectedSlot = -1
+      activeMediaIdx = -1
+      connectedMedia = null
+      val mode = activeConfig?.stage1AudioMode ?: Stage1AudioMode.GSM_BRIDGE
       when (mode) {
         Stage1AudioMode.TONE -> {
           if (media != null && !stopping.get()) {
@@ -911,10 +981,11 @@ class PjSipEngine : SipEngine {
           }
         }
 
+        Stage1AudioMode.GSM_BRIDGE,
         Stage1AudioMode.SILENCE -> {
-          if (slot >= 0) {
+          if (slot >= 0 && boundPortRate > 0) {
             try {
-              PjSipNativeBridge.disconnectAudioPortFromCall(connectedStage1Rate, slot)
+              PjSipNativeBridge.disconnectAudioPortFromCall(boundPortRate, slot)
             } catch (_: Exception) {
             }
           }
@@ -936,6 +1007,7 @@ class PjSipEngine : SipEngine {
     private const val START_TIMEOUT_MS = 15_000L
     private const val STOP_TIMEOUT_MS = 8_000L
     private const val OP_TIMEOUT_MS = 5_000L
+    private const val STAT_TIMEOUT_MS = 250L
     private const val IP_CHANGE_DEBOUNCE_MS = 1_500L
 
     // From PJPROJECT 2.18 pjmedia/include/pjmedia/stream.h (not re-exported in SWIG symbols.i).

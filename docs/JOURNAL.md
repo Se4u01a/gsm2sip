@@ -104,3 +104,28 @@
 - Docker `env -u ANDROID_NDK_ROOT ./native/build-pjsip.sh --target=android` — PASS (`libpjsua2.so` 7.1M, `libc++_shared.so` 1.8M, `nm -D` экспорты `JNI_OnLoad` и `Java_org_pjsip_gsm2sip_Gsm2SipJni_nativeSelfTest` OK).
 - Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon` — PASS (`BUILD SUCCESSFUL`: `testPjsipDebugUnitTest` `35/35`, `testLegacyDebugUnitTest` `34/34`, оба debug APK собраны).
 - Docker `aapt2` / `zipalign -c -v 4` / `dexdump` на `app-pjsip-debug.apk` — PASS (`extractNativeLibs=false`, `Verification succesful`, `DEX_SINGLE_STACK_CLEAN`).
+
+## 2026-11-30 — Этап 2: Выделение `GsmAudioEngine`, `PlaybackPacer` и подключение GSM↔SIP аудио (`2.1` + `2.2`)
+
+### Контекст и факты
+- Пользователь провёл полевую проверку Этапа 1 (`v1.5.0-pjsip.1`) на реальном телефоне и подтвердил: базовый SIP-обмен работает корректно, в RTP идёт заглушка (тон 440 Гц), требуется переход к Этапу 2 (реальный GSM-звук).
+- В `app/src/main/` без изменений в legacy `RtpSession.kt` напрямую переиспользованы `DeviceProfile` (`sm6150()`), `RootShell`, `GsmCallManager`, `CaptureSource`, `AudioRecordSource`, `RootPcm`, `RootPcmCapture`, `DtmfRelay`.
+- Сверены реальные SWIG-классы PJSUA2 (`StreamStat.java`, `RtcpStat.java`, `RtcpStreamStat.java`, `MathStat.java`, `JbufState.java`) перед добавлением `getCallStreamStatSummary()`.
+
+### Что сделано и принятые решения
+- **Этап 2.1 (`88f7b96`):**
+  - Выделены `GsmAudioDsp.kt` (чистый DSP, soft limiter с коленом 24576, 5 мс fade-in, mono->stereo, 4-tap Catmull-Rom 8→16 кГц и 3-tap `[1,2,1]/4` 16→8 кГц, `EchoNoiseGate`), `PlaybackPacer.kt` (64-битное разворачивание unsigned 32-bit `playbackHeadPosition`, целевой запас 40 мс строго ниже буфера `AudioTrack`, автоматический fallback на 20 мс wall-clock после 100 мс застоя счётчика и возврат при возобновлении, `writeCompleteFrame` с завершением partial writes без busy-spin), `AudioFramePipe.kt` (`PjSipAudioFramePipe` поверх `DirectByteBuffer`), `AudioHalDrainParser.kt` и `GsmAudioEngine.kt` (с сериализацией конкурентного `stop()` во время `initAudio()` через `initFinished` latch + `startThread.interrupt()`, и приоритетом `THREAD_PRIORITY_URGENT_AUDIO` для `GSM-Play`/`GSM-Capt`).
+  - Написан 21 детерминированный unit-тест (`GsmAudioDspTest=10`, `PlaybackPacerTest=6`, `AudioHalDrainParserTest=5`).
+- **Этап 2.2:**
+  - `Stage1AudioMode.GSM_BRIDGE` стал режимом по умолчанию в `SipConfig` и `SipGatewayRuntimeFactory` (диагностические `tone`/`loopback`/`silence` сохранены через `stage1_audio_mode`).
+  - В `PjSipEngine`: `GatewayCall` фиксирует `boundPortRate` (8000 или 16000) при первом активном медиа и не меняет порт при hold/resume/re-INVITE/смене кодека (конференц-мост PJMEDIA ресемплирует автоматически); `ToneGenerator` создаётся только в режиме `TONE`; добавлен `getCallStreamStatSummary(handle)` с таймаутом 250 мс и явным `stat.delete()`.
+  - В `PjCallOrchestrator`: добавлен асинхронный запуск `GsmAudioSession` на `pj-audio-life` (с `ensureRecordAudioAppOps`), независимый от `callGeneration` поллер освобождения `AUDIO_DEVICE_OUT_TELEPHONY_TX` на `pj-hal-drain` (устраняет баг legacy `CallOrchestrator`, где смена поколения сбрасывала ожидание HAL drain), задержка и входящих GSM, и исходящих SIP→GSM (с `180 Ringing`) до готовности HAL, передача `setAgentMuted` и 10-секундной телеметрии в `BridgeListener.onRtpStats`.
+  - Добавлены 4 Robolectric-теста в `PjCallOrchestratorTest` (итого 8 тестов в классе).
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`INVARIANTS OK (62 files checked in 39 ms)`, host CTest `2/2`).
+- Docker `ctest --test-dir native/build-linux --output-on-failure` — PASS (`3/3` в `1.71 s`).
+- Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon` — PASS (`BUILD SUCCESSFUL`, 0 предупреждений в новом/изменённом коде Stage 2):
+  - `testPjsipDebugUnitTest`: **60/60** (`PjCallOrchestratorTest=8`, `AudioHalDrainParserTest=5`, `GsmAudioDspTest=10`, `PlaybackPacerTest=6`, `DtmfTest=13`, `CallMediaReadinessTrackerTest=2`, `DtmfTimestampTrackerTest=3`, `RegistrationBackoffPolicyTest=2`, `SipConfigValidatorTest=5`, `SipHeaderParserTest=6`);
+  - `testLegacyDebugUnitTest`: **34/34**.
+- Docker `aapt2` / `zipalign -c -v 4` / `unzip` / `dexdump` на `app-pjsip-debug.apk` — PASS (`extractNativeLibs=false`, `Verification succesful`, `libc++_shared.so` + `libpjsua2.so` STORED `compress_type=0`, `DEX: SINGLE_STACK_CLEAN + GsmAudioEngine present`).

@@ -107,9 +107,19 @@
   - `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest` проходит на 100% (`56/56` pjsip + `34/34` legacy), 0 предупреждений в новых файлах.
 
 ### 2.2. Подключение `GsmAudioEngine` к `GsmAudioPort` (8/16 кГц), ожидание drain Qualcomm HAL и телеметрия
-- **Статус:** `IN_PROGRESS`
+- **Статус:** `DONE`
 - **Зависимости:** `2.1`
 - **Цель:** переключить `pjsip` flavor с заглушки 440 Гц на реальный двусторонний GSM↔SIP аудиотракт (`Stage1AudioMode.GSM_BRIDGE` по умолчанию, с сохранением диагностических режимов `tone`/`loopback`/`silence`), подключить `GsmAudioPort` 8/16 кГц в `PjSipEngine` без переоткрытия при hold/re-INVITE/смене кодека, реализовать в `PjCallOrchestrator` запуск/остановку `GsmAudioEngine`, ожидание drain `AUDIO_DEVICE_OUT_TELEPHONY_TX` до 18 с (независимо от `callGeneration`) для входящих GSM и исходящих SIP→GSM вызовов, передачу `setAgentMuted` и 10-секундную телеметрию (AudioTrack + `GsmAudioPort` + PJSIP `getStreamStat`).
+- **Изменения:**
+  - `SipModels.kt` / `SipEngine.kt` / `SipGatewayRuntimeFactory.kt`: добавлен режим `Stage1AudioMode.GSM_BRIDGE` (по умолчанию в `SipConfig` и `SipGatewayRuntimeFactory`; диагностические `tone`/`loopback`/`silence` сохранены), добавлен метод `SipEngine.getCallStreamStatSummary(handle)`.
+  - `PjSipEngine.kt`: подключение `GsmAudioPort` (8/16 кГц) в режиме `GSM_BRIDGE` с фиксацией `boundPortRate` на всё время звонка (hold/resume/re-INVITE/смена кодека используют ресемплер конференц-моста PJMEDIA без переоткрытия `GsmAudioEngine`), условное выделение `ToneGenerator` только в режиме `TONE`, безопасная выборка `Call.getStreamStat()` с `stat.delete()` и таймаутом 250 мс.
+  - `PjCallOrchestrator.kt` + `GsmAudioSession`: асинхронный запуск `GsmAudioEngine` на выделенном `pj-audio-life` (с `ensureRecordAudioAppOps`), независимый от `callGeneration` поллер drain `AUDIO_DEVICE_OUT_TELEPHONY_TX` на `pj-hal-drain` (до 18 с на SM6150), удержание входящих GSM и исходящих SIP→GSM (с `180 Ringing`) до готовности HAL, передача `setAgentMuted` и 10-секундной телеметрии в `BridgeListener.onRtpStats`.
+  - `PjCallOrchestratorTest.kt`: добавлены 4 Robolectric-теста Stage 2.2 (жизненный цикл `GSM_BRIDGE` + hold/re-INVITE + mute + telemetry, ожидание Qualcomm HAL drain для SIP→GSM и GSM→SIP, разрыв во время медленного `start()`, отсутствие старта GSM-аудио в режиме `TONE`).
+- **Критерии приёмки:**
+  - `.\tools\Dev.ps1 check` — PASS (`62` файла, `2/2` C++ host теста);
+  - Linux PJSIP 2.18 `ctest` — PASS (`3/3`);
+  - `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug` — PASS (`60/60` pjsip + `34/34` legacy, 0 предупреждений в новом/изменённом коде Stage 2);
+  - `app-pjsip-debug.apk`: `extractNativeLibs=false`, `zipalign -c -v 4` OK, `dexdump` подтверждает наличие `GsmAudioEngine` и отсутствие legacy SIP/RTP классов.
 
 ---
 
