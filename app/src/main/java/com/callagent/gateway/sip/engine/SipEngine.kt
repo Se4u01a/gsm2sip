@@ -33,7 +33,7 @@ interface SipEngine {
    * Place an outgoing GSM -> SIP call to [targetNumber] (SIM MSISDN or account fallback).
    * Automatically adds P-Asserted-Identity for [callerNumber] (or anonymous@anonymous.invalid).
    */
-  fun makeCall(targetNumber: String, callerNumber: String?, generation: Long): SipCallHandle?
+  fun makeCall(targetNumber: String, callerNumber: String?): SipCallHandle?
 
   fun sendRinging(handle: SipCallHandle)
   fun answer(handle: SipCallHandle)

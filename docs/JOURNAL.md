@@ -78,3 +78,29 @@
 ### Фактически запущенные проверки
 - `.\tools\Dev.ps1 check` — PASS (`INVARIANTS OK (45 files checked in 24 ms)`, `ctest`: `100% tests passed out of 2`).
 - Docker daemon на локальной Windows-машине остановлен (`docker info` rc=1); прогон `build-pjsip.sh` и `./gradlew` перенесён на запуск в Docker / Linux сборочном сервере.
+
+## 2026-11-30 — Ревью R1: устранение дефектов перед полевой приёмкой и полный Docker/Linux/Android прогон
+
+### Контекст и факты
+- Проведено двухэтапное код-ревью (первый проход + углублённый аудит с проверкой реальных исходников PJPROJECT 2.18) всех изменений Этапа 1.
+- На локальной Windows-машине запущен Docker (`gsm2sip-pjsip-builder:latest`), что позволило впервые прогнать всю цепочку Linux-тестов, Android NDK кросс-сборки, Gradle unit-тестов и верификации APK.
+- Во время добавления живого интеграционного теста `onUnload` в `test_pjsip_integration.cpp` подтверждён критичный контракт `pjsip/src/pjsip/sip_endpoint.c:305-315` (`unload_module`): callback `mod->unload()` **не имеет права** сбрасывать `mod->id = -1`, иначе срабатывает `pj_assert(mod->id >= 0)` в PJSIP — PJSIP сам очищает `endpt->modules[mod->id]` и выставляет `mod->id = -1` после возврата `unload()`.
+
+### Что сделано и принятые решения
+- **Жизненный цикл PJSIP и сеть (`PjSipEngine.kt`, `GatewayService.kt`, `SipGatewayRuntime.kt`):**
+  - В `PjSipEngine`: передача владения `LogWriter` в `Endpoint` (`writer.swigReleaseOwnership()`, без двойного `delete()`), безопасные хелперы `executeOnControl`/`submitOnControl`/`scheduleOnControl` с защитой от `RejectedExecutionException` в SWIG-колбэках, повторное разрешение DNS для фильтра `allowedIps_` при ретраях и после первого `200 OK`, `@Volatile toneGenerator` и корректный `stopTransmit` при hold/inactive.
+  - В `GatewayService`: добавлен флаг `SipGatewayRuntime.managesOwnRegistrationBackoff` и `fatalConfigError` — `onCapabilitiesChanged` больше не разрушает `PjSipEngine` во время backoff (`15 с..5 мин`) и не запускает бесконечный цикл рестартов при запрещённых TLS/SRTP; `stopGateway()` вынесен на фоновый поток с синхронизацией `stopRuntimeSync` против ANR на Main Thread.
+- **Сборка и строгая изоляция одного стека (`app/build.gradle.kts`, `native/build-pjsip.sh`, `native/config_site.h`, `build.sh`):**
+  - Исключение legacy SIP/RTP/CallOrchestrator/G722Codec из `compilePjsip*`; перенос `PcmaCodecTest` в `app/src/testLegacy/`; `PJMEDIA_HAS_SPEEX_AEC 0`; `--disable-libsrtp`, `--disable-android-mediacodec`, `ANDROID_NDK_HOME` fallback, `PJPROJECT_DIR`, `PJSIP_JOBS`, `--no-hardlinks`, строгая проверка экспортов `nm`.
+- **C++ SIP-фильтр (`native/src/sip_filter.cpp`, `native/tests/test_pjsip_integration.cpp`):**
+  - Реализован `onUnload` (сброс `g_installed` без трогания `mod->id`), удаление пустого `Allow:` (`pj_list_erase`), добавлены живые UDP-тесты `403`, тихого drop `ACK`, `405` с `Allow` без `MESSAGE` и `onUnload`.
+- **Оркестрация, GSM и парсинг SIP (`PjCallOrchestrator.kt`, `GsmCallManager.kt`, `SipHeaderParser.kt`, `SmsReceiver.kt`):**
+  - Однопоточный `pj-bridge` и сопоставление `SipCallHandle(callId, generation)`; восстановлена обработка раннего отбоя GSM в `GSM_DIALING` до привязки `activeGsmCall`; защита от MMI/USSD (`*`/`#`) в `SipHeaderParser`, `PjCallOrchestrator` и `GsmCallManager.makeCall`; dual-SIM определение `own_number_slot_<slot>` + E.164; таймаут `SIP_ANSWER_TIMEOUT_MS` для dialler-вызовов; bounded `stop()`; изоляция call-waiting второго GSM-вызова в `GsmCallManager` без разрушения `activeCall` и аудио-маршрута; строгая очистка `P-Asserted-Identity` (ASCII-цифры и ведущий `+`, без `#`) и `lastIndexOf('<')` в `extractSipUser`; отключение SMS→SIP в `pjsip` flavor (`supportsSipMessages = false`) и маскировка номеров в logcat.
+- **Гигиена и инварианты:** устранены CRLF в `setup.sh`, `app/build.gradle.kts`, `GsmCallManager.kt`, `SmsReceiver.kt`, `PcmaCodecTest.kt`; расширен `tools/check_invariants.py` (54 файла).
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`INVARIANTS OK (54 files checked in 46 ms)`, host CTest `2/2`: `frame_queue`, `sip_filter_policy`).
+- Docker `cmake --build native/build-linux -j && ctest --test-dir native/build-linux --output-on-failure -V` — PASS (`3/3` в `1.62 s`: `frame_queue`, `sip_filter_policy`, `pjsip_integration` с живыми UDP-тестами фильтра и `onUnload`).
+- Docker `env -u ANDROID_NDK_ROOT ./native/build-pjsip.sh --target=android` — PASS (`libpjsua2.so` 7.1M, `libc++_shared.so` 1.8M, `nm -D` экспорты `JNI_OnLoad` и `Java_org_pjsip_gsm2sip_Gsm2SipJni_nativeSelfTest` OK).
+- Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon` — PASS (`BUILD SUCCESSFUL`: `testPjsipDebugUnitTest` `35/35`, `testLegacyDebugUnitTest` `34/34`, оба debug APK собраны).
+- Docker `aapt2` / `zipalign -c -v 4` / `dexdump` на `app-pjsip-debug.apk` — PASS (`extractNativeLibs=false`, `Verification succesful`, `DEX_SINGLE_STACK_CLEAN`).

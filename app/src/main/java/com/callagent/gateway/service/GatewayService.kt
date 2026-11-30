@@ -29,24 +29,30 @@ import com.callagent.gateway.GatewayApp
 import com.callagent.gateway.MainActivity
 import com.callagent.gateway.R
 import com.callagent.gateway.RootShell
-import com.callagent.gateway.bridge.CallOrchestrator
+import com.callagent.gateway.sip.engine.BridgeListener
+import com.callagent.gateway.sip.engine.BridgeState
 import com.callagent.gateway.gsm.GsmCallManager
 import com.callagent.gateway.sip.engine.SipGatewayRuntime
 import java.net.Inet4Address
 import java.net.NetworkInterface
-import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
-/**
- * Foreground service: keeps the SIP client registered 24/7.
- *
- * Holds a WiFi lock and wake lock to prevent the device from
- * sleeping and dropping the SIP registration.
- */
+internal data class SmsSendRequest(
+    val contentType: String?,
+    val target: String?,
+    val text: String,
+    val id: String?,
+    val subId: Int?,
+    val slot: Int?
+)
+
+/** Foreground service owning the SIP runtime, Wi-Fi lock and wake lock. */
 class GatewayService : Service() {
 
-    @Volatile private var sipRuntime: SipGatewayRuntime? = null
+    private val runtimeRef = AtomicReference<SipGatewayRuntime?>()
+    private val sipRuntime: SipGatewayRuntime? get() = runtimeRef.get()
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
@@ -169,7 +175,7 @@ class GatewayService : Service() {
             override fun onAvailable(network: Network) {
                 Log.i(TAG, "Network available")
                 logTransportIfChanged()
-                checkNetworkChanged()
+                checkNetworkChanged(networkAvailable = true)
             }
             override fun onLost(network: Network) {
                 Log.i(TAG, "Network lost")
@@ -252,22 +258,22 @@ class GatewayService : Service() {
         networkCallback = null
     }
 
-    private fun checkNetworkChanged() {
+    private fun checkNetworkChanged(networkAvailable: Boolean = false) {
+        if (stopped || fatalConfigError || initializing.get()) return
         // Skip if no prior IP (first start handles its own init)
         if (currentLocalIp.isEmpty()) return
         if (cfgServer.isEmpty()) return
         // During an active call, skip network checks — cellular SUSPENDED
         // is normal and WiFi handles SIP/RTP traffic.
-        val busy = sipRuntime?.isCallActive == true
-        if (busy) return
+        val rt = sipRuntime
+        if (rt?.isCallActive == true) return
         val newIp = getLocalIp()
         if (newIp == "0.0.0.0") return
         val ipChanged = newIp != currentLocalIp
-        val notRegistered = sipRuntime?.isRegistered != true
+        val notRegistered = rt?.isRegistered != true
         if (ipChanged) {
             val prevIp = currentLocalIp
             currentLocalIp = newIp
-            val rt = sipRuntime
             if (rt != null) {
                 broadcastLog("NET: IP changed $prevIp → $newIp, notifying SIP runtime")
                 rt.handleNetworkIpChanged()
@@ -276,8 +282,26 @@ class GatewayService : Service() {
                 reconnect()
             }
         } else if (notRegistered) {
-            broadcastLog("NET: registration lost, reconnecting")
-            reconnect()
+            when {
+                rt != null && rt.managesOwnRegistrationBackoff -> {
+                    // PJSIP drives its own RegistrationBackoffPolicy (15s..5min); never tear
+                    // down and recreate the endpoint on ConnectivityManager capability churn.
+                    if (networkAvailable) {
+                        broadcastLog("NET: network available while unregistered, retrying registration")
+                        rt.retryRegistrationNow()
+                    }
+                }
+                rt == null -> {
+                    if (networkAvailable) {
+                        broadcastLog("NET: network available with no SIP runtime, reconnecting")
+                        reconnect()
+                    }
+                }
+                else -> {
+                    broadcastLog("NET: registration lost, reconnecting")
+                    reconnect()
+                }
+            }
         }
     }
 
@@ -294,10 +318,7 @@ class GatewayService : Service() {
         broadcastStatus("STARTING", "Reconnecting...")
         updateNotification(NotifState.WARN, "Connecting")
 
-        // Tear down existing runtime
-        sipRuntime?.stop()
-        sipRuntime = null
-
+        // Existing runtime is stopped inside initSipClient() on the reconnect thread.
         val gen = initGeneration.incrementAndGet()
         thread(name = "gateway-reconnect") {
             try {
@@ -539,6 +560,7 @@ class GatewayService : Service() {
      * because the broadcast that delivered it is not repeatable.
      */
     private fun flushSmsQueue(reason: String) {
+        if (!SipGatewayRuntimeFactory.supportsSipMessages) return
         if (!smsFlushing.compareAndSet(false, true)) return
         thread(name = "sms-flush") {
             try {
@@ -608,7 +630,6 @@ class GatewayService : Service() {
      * can map an SMS to an assistant exactly as it maps a call.
      */
     private fun sendSmsOverSip(sip: SipGatewayRuntime, sms: PendingSms): Int {
-        val prefs = getSharedPreferences("gateway", MODE_PRIVATE)
         val configuredOwn = ownNumberForSub(sms.subId)
         val target = sms.to.ifEmpty { configuredOwn }.ifEmpty { cfgUser }
         val targetUri = "sip:$target@$cfgServer"
@@ -641,16 +662,13 @@ class GatewayService : Service() {
      * promise that the message is now ours to deliver and report on, so
      * nothing is answered 202 until it is safely on disk.
      */
-    fun onSmsSendRequest(msg: com.callagent.gateway.sip.SipMessage): Pair<Int, List<String>> {
+    internal fun onSmsSendRequest(msg: SmsSendRequest): Pair<Int, List<String>> {
         val type = msg.contentType?.lowercase().orEmpty()
         if (type.isNotEmpty() && !type.startsWith("text/plain")) {
             broadcastLog("SMS send refused: unsupported Content-Type '$type'")
             return 415 to emptyList()
         }
-        val target = (msg.header("x-sms-to")
-            ?: msg.requestUri?.let { msg.extractUser(it) }
-            ?: msg.to?.let { msg.extractUser(it) })
-            ?.trim().orEmpty()
+        val target = msg.target?.trim().orEmpty()
         // Reduce to ASCII before anything measures or stores the text, so the
         // part count, the encoding and the log all describe what actually
         // goes out rather than what the server sent.
@@ -660,7 +678,7 @@ class GatewayService : Service() {
         // is not what the modem mis-decodes.  Folding it would turn a Russian,
         // Hebrew or Arabic message that would have arrived intact into a row
         // of '?', so it is sent through unchanged even with the setting on.
-        val rawText = msg.body
+        val rawText = msg.text
         val foldToAscii = getSharedPreferences("gateway", MODE_PRIVATE)
             .getBoolean("translit_ascii", false)
         val folded =
@@ -682,15 +700,7 @@ class GatewayService : Service() {
             return 503 to emptyList()
         }
 
-        // Without an X-SMS-Id, key the message on its SIP transaction instead
-        // of minting a fresh id.  Over UDP a MESSAGE whose 202 is slow to
-        // arrive is retransmitted (0.5 s, 1 s, 2 s...) with the same Call-ID
-        // and CSeq; a fresh id per copy made every retransmission a new SMS —
-        // three texts arrived as seven from a phone on Wi-Fi power save.
-        val id = msg.header("x-sms-id")?.trim().takeUnless { it.isNullOrEmpty() }
-            ?: msg.callId?.trim()?.takeIf { it.isNotEmpty() }
-                ?.let { callId -> "sip-" + UUID.nameUUIDFromBytes("$callId ${msg.cseq}".toByteArray()) }
-            ?: SmsStore.newId()
+        val id = msg.id ?: SmsStore.newId()
         // What this message will actually cost, answered in the 202 rather
         // than after the fact: one character outside GSM-7 forces the whole
         // message to UCS-2, which halves a part from 160 characters to 70 —
@@ -705,10 +715,7 @@ class GatewayService : Service() {
             return 202 to cost
         }
 
-        val subId = resolveSubscription(
-            msg.header("x-sms-sim-sub")?.trim()?.toIntOrNull(),
-            msg.header("x-sms-sim-slot")?.trim()?.toIntOrNull()
-        )
+        val subId = resolveSubscription(msg.subId, msg.slot)
         val measured = measureSms(text)
         SmsOutbox.add(
             this,
@@ -807,6 +814,7 @@ class GatewayService : Service() {
 
     /** Hand anything not yet given to the modem to the modem. */
     private fun dispatchOutbox() {
+        if (!SipGatewayRuntimeFactory.supportsSipMessages) return
         if (!smsDispatching.compareAndSet(false, true)) {
             smsDispatchAgain = true
             return
@@ -844,6 +852,7 @@ class GatewayService : Service() {
     /** Re-report anything the server has not acknowledged yet.  A report that
      *  was refused or lost is no less true for it. */
     private fun sweepOutboxReports() {
+        if (!SipGatewayRuntimeFactory.supportsSipMessages) return
         thread(name = "sms-report-sweep") {
             for (sms in SmsOutbox.all(this)) {
                 if (sms.finalReported) continue
@@ -854,7 +863,7 @@ class GatewayService : Service() {
     }
 
     private fun reportOutbox(id: String?) {
-        if (id == null) return
+        if (!SipGatewayRuntimeFactory.supportsSipMessages || id == null) return
         thread(name = "sms-report") { reportOutboxNow(id) }
     }
 
@@ -961,7 +970,6 @@ class GatewayService : Service() {
             broadcastLog("SMS report $event for ${sms.id} deferred — not registered")
             return false
         }
-        val prefs = getSharedPreferences("gateway", MODE_PRIVATE)
         val own = ownNumberForSub(sms.subId).ifEmpty { cfgUser }
         val body = org.json.JSONObject().apply {
             put("id", sms.id)
@@ -1028,12 +1036,12 @@ class GatewayService : Service() {
      * to ask.
      */
     private fun broadcastCurrentStatus() {
-        val stateName = sipRuntime?.bridgeStateName ?: CallOrchestrator.BridgeState.IDLE.name
+        val stateName = sipRuntime?.bridgeStateName ?: BridgeState.IDLE.name
         val registered = sipRuntime?.isRegistered == true
         val info = when {
             stopped -> "Stopped"
-            stateName == CallOrchestrator.BridgeState.IDLE.name && registered -> "SIP registered"
-            stateName == CallOrchestrator.BridgeState.IDLE.name -> "Connecting"
+            stateName == BridgeState.IDLE.name && registered -> "SIP registered"
+            stateName == BridgeState.IDLE.name -> "Connecting"
             else -> stateName
         }
         broadcastStatus(if (stopped) "STOPPED" else stateName, info)
@@ -1064,9 +1072,9 @@ class GatewayService : Service() {
         if (!stopped && (sipRuntime != null || initializing.get())) {
             Log.i(TAG, "startGateway: already running, skipping restart")
             // Broadcast current state so the Activity picks up the live status
-            val stateName = sipRuntime?.bridgeStateName ?: CallOrchestrator.BridgeState.IDLE.name
+            val stateName = sipRuntime?.bridgeStateName ?: BridgeState.IDLE.name
             val registered = sipRuntime?.isRegistered == true
-            val info = if (stateName == CallOrchestrator.BridgeState.IDLE.name) {
+            val info = if (stateName == BridgeState.IDLE.name) {
                 if (registered) "SIP registered" else "Connected"
             } else {
                 stateName
@@ -1075,10 +1083,9 @@ class GatewayService : Service() {
             return
         }
 
-        // Clean up any existing runtime before starting a new one
-        sipRuntime?.stop()
-        sipRuntime = null
+        // Previous runtime (if any) is stopped off the main thread inside initSipClient().
         stopped = false
+        fatalConfigError = false
 
         // Load call stats from persistent store so counters survive restarts
         onlineSince = 0L
@@ -1160,9 +1167,10 @@ class GatewayService : Service() {
     }
 
     /** Shared SIP init — called from both startGateway and reconnect threads. */
+    @Synchronized
     private fun initSipClient(gen: Int) {
         /** True while this thread is still the newest bring-up. */
-        fun current() = gen == initGeneration.get()
+        fun current() = !stopped && gen == initGeneration.get()
 
         if (!current()) {
             Log.w(TAG, "initSipClient: superseded before start (gen $gen)")
@@ -1172,11 +1180,10 @@ class GatewayService : Service() {
         // A previous client must be gone before another socket is bound to
         // :5060.  reconnect() already does this, but startGateway() and the
         // stale-init recovery reach here without it.
-        sipRuntime?.let {
+        runtimeRef.getAndSet(null)?.let {
             Log.w(TAG, "initSipClient: stopping previous SIP runtime")
             broadcastLog("SIP: stopping previous client before rebind")
             it.stop()
-            sipRuntime = null
         }
 
         checkDefaultDialer()
@@ -1195,8 +1202,9 @@ class GatewayService : Service() {
         }
 
         var createdRuntime: SipGatewayRuntime? = null
-        val orchListener = object : CallOrchestrator.OrchestratorListener {
-            override fun onStateChanged(state: CallOrchestrator.BridgeState, info: String) {
+        val orchListener = object : BridgeListener {
+            override fun onStateChanged(state: BridgeState, info: String) {
+                if (!current()) return
                 Log.i(TAG, "Bridge: $state - $info")
                 // The call lifecycle only ever reached logcat and the status
                 // pill; the log viewer showed SIP and audio lines with no
@@ -1211,18 +1219,18 @@ class GatewayService : Service() {
                     // any report the server never acknowledged goes again.
                     flushSmsQueue("registered")
                     sweepOutboxReports()
-                } else if (!registered && state == CallOrchestrator.BridgeState.IDLE) {
+                } else if (!registered && state == BridgeState.IDLE) {
                     onlineSince = 0L
                 }
 
                 // Track call direction and number
                 when (state) {
-                    CallOrchestrator.BridgeState.GSM_RINGING -> {
+                    BridgeState.GSM_RINGING -> {
                         currentCallIncoming = true
                         currentCallNumber = info.removePrefix("GSM call from ")
                         if (currentAttemptStart == 0L) currentAttemptStart = System.currentTimeMillis()
                     }
-                    CallOrchestrator.BridgeState.GSM_DIALING -> {
+                    BridgeState.GSM_DIALING -> {
                         currentCallIncoming = false
                         currentCallNumber = info.removePrefix("Dialing ")
                         if (currentAttemptStart == 0L) currentAttemptStart = System.currentTimeMillis()
@@ -1231,11 +1239,11 @@ class GatewayService : Service() {
                 }
 
                 // Track call start / end
-                if (state == CallOrchestrator.BridgeState.BRIDGED && currentCallStart == 0L) {
+                if (state == BridgeState.BRIDGED && currentCallStart == 0L) {
                     currentCallStart = System.currentTimeMillis()
                     if (currentCallIncoming) incomingCalls++ else outgoingCalls++
                 }
-                if (state == CallOrchestrator.BridgeState.IDLE &&
+                if (state == BridgeState.IDLE &&
                     (currentCallStart != 0L || currentAttemptStart != 0L)
                 ) {
                     // A zero duration is how the list already renders an
@@ -1266,19 +1274,19 @@ class GatewayService : Service() {
 
                 // Map bridge state to notification status text
                 val (notifState, statusText) = when (state) {
-                    CallOrchestrator.BridgeState.IDLE ->
+                    BridgeState.IDLE ->
                         if (registered) NotifState.OK to "Connected"
                         else NotifState.WARN to "Connecting"
-                    CallOrchestrator.BridgeState.GSM_DIALING ->
+                    BridgeState.GSM_DIALING ->
                         NotifState.OK to "Dialing"
-                    CallOrchestrator.BridgeState.BRIDGED ->
+                    BridgeState.BRIDGED ->
                         NotifState.OK to "In-Call"
-                    CallOrchestrator.BridgeState.GSM_RINGING,
-                    CallOrchestrator.BridgeState.GSM_ANSWERED,
-                    CallOrchestrator.BridgeState.SIP_CALLING,
-                    CallOrchestrator.BridgeState.SIP_RINGING ->
+                    BridgeState.GSM_RINGING,
+                    BridgeState.GSM_ANSWERED,
+                    BridgeState.SIP_CALLING,
+                    BridgeState.SIP_RINGING ->
                         NotifState.OK to "In-Call"
-                    CallOrchestrator.BridgeState.TEARING_DOWN ->
+                    BridgeState.TEARING_DOWN ->
                         NotifState.OK to "In-Call"
                 }
                 updateNotification(notifState, statusText)
@@ -1311,11 +1319,10 @@ class GatewayService : Service() {
             onConnectionLost = { reconnect() }
         )
         createdRuntime = runtime
-        sipRuntime = runtime
 
         // Last check before anything binds a socket: if a newer bring-up has
         // started meanwhile, this client must not exist at all.
-        if (!current() || sipRuntime !== runtime) {
+        if (!current()) {
             Log.w(TAG, "initSipClient: superseded before start (gen $gen) — discarding")
             runtime.stop()
             return
@@ -1323,24 +1330,46 @@ class GatewayService : Service() {
 
         try {
             runtime.start()
-            broadcastLog("[v${BuildConfig.VERSION_NAME}/${runtime.stackName}] SIP client started, registering with $cfgServer:$cfgPort")
-            broadcastStatus("STARTING", "Registering with $cfgServer")
         } catch (e: Exception) {
+            runtime.stop()
+            if (!current()) return
+            if (e is IllegalArgumentException) {
+                fatalConfigError = true
+            }
             Log.e(TAG, "Failed to start SIP client: ${e.message}", e)
             broadcastLog("ERROR: SIP start failed — ${e.message}")
             broadcastStatus("ERROR", "SIP start failed: ${e.message}")
+            return
         }
+        runtimeRef.set(runtime)
+        if (!current()) {
+            if (runtimeRef.compareAndSet(runtime, null)) runtime.stop()
+            return
+        }
+        broadcastLog("[v${BuildConfig.VERSION_NAME}/${runtime.stackName}] SIP client started, registering with $cfgServer:$cfgPort")
+        if (!runtime.isRegistered) broadcastStatus("STARTING", "Registering with $cfgServer")
     }
 
     @Volatile private var stopped = false
+    @Volatile private var fatalConfigError = false
+
+    @Synchronized
+    private fun stopRuntimeSync(runtime: SipGatewayRuntime) {
+        runtime.stop()
+    }
 
     private fun stopGateway() {
         if (stopped) return
         stopped = true
+        initGeneration.incrementAndGet()
         onlineSince = 0L
         Log.i(TAG, "Stopping gateway")
-        sipRuntime?.stop()
-        sipRuntime = null
+        val oldRuntime = runtimeRef.getAndSet(null)
+        if (oldRuntime != null) {
+            thread(name = "gateway-stop", isDaemon = false) {
+                stopRuntimeSync(oldRuntime)
+            }
+        }
         releaseLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -1781,6 +1810,7 @@ class GatewayService : Service() {
         /** A send result or delivery report landed — let the service tell the
          *  server about it. */
         fun reportSmsProgress(context: Context, id: String) {
+            if (!SipGatewayRuntimeFactory.supportsSipMessages) return
             val intent = Intent(context, GatewayService::class.java).apply {
                 action = ACTION_SMS_REPORT
                 putExtra(EXTRA_SMS_ID, id)

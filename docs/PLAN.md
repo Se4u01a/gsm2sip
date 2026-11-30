@@ -69,6 +69,23 @@
   - `.\tools\Dev.ps1 check` проходит чисто;
   - задокументированы шаги сборки и ручной приёмки Этапа 1 на Poco X3 NFC.
 
+### R1. Ревью проекта и полная верификация сборки/тестов перед полевой приёмкой
+- **Статус:** `DONE`
+- **Зависимости:** `1.3`
+- **Цель:** провести сквозное ревью от скриптов сборки APK и C++ фильтра до разбора INVITE, жизненного цикла PJSUA2, обработки сетевых событий, dual-SIM, MMI/USSD и освобождения ресурсов; устранить найденные дефекты и подтвердить полную сборку и прогон всех автотестов в Docker/Linux/Android и на Windows.
+- **Изменения:**
+  - **Сборка и изоляция одного стека:** compile-time исключение legacy SIP/RTP/CallOrchestrator/G722Codec из `compilePjsip*` (`app/build.gradle.kts`), перенос `PcmaCodecTest` в `testLegacy`, поддержка выбора flavor в `build.sh`, поддержка `ANDROID_NDK_HOME` / `PJPROJECT_DIR` / `PJSIP_JOBS` / `--disable-libsrtp` / `--disable-android-mediacodec` в `native/build-pjsip.sh`, `PJMEDIA_HAS_SPEEX_AEC 0` в `native/config_site.h`.
+  - **C++ SIP-фильтр (`native/src/sip_filter.cpp`):** добавлен `onUnload` callback для автоматического сброса `g_installed` при `libDestroy()`, удаление пустого `Allow:` после вычищения `MESSAGE`; в `test_pjsip_integration.cpp` добавлены живые UDP-проверки `403`, тихого drop `ACK`, `405` без `MESSAGE` в `Allow:` и `onUnload`.
+  - **PJSIP runtime (`PjSipEngine.kt`, `GatewayService.kt`, `SipGatewayRuntime.kt`):** устранение double-free `LogWriter` (`swigReleaseOwnership`), защита от `RejectedExecutionException` в SWIG-колбэках, восстановление списка IP фильтра при запоздалом DNS, `@Volatile toneGenerator` и `stopTransmit` при hold/inactive; в `GatewayService.kt` устранён шторм пересоздания PJSIP на `onCapabilitiesChanged` и бесконечный цикл перезапуска при ошибке TLS/SRTP, остановка runtime вынесена с Main Thread.
+  - **Оркестрация и GSM (`PjCallOrchestrator.kt`, `GsmCallManager.kt`, `SipHeaderParser.kt`, `SmsReceiver.kt`):** однопоточная сериализация событий (`pj-bridge`), полное сопоставление `SipCallHandle(callId, generation)`, исправлена обработка раннего отбоя GSM в `GSM_DIALING`, защита от MMI/USSD (`*`/`#`) на всех уровнях, dual-SIM выбор `own_number_slot_<slot>` + E.164, таймаут `SIP_ANSWER_TIMEOUT_MS` для dialler-вызовов, изоляция второго входящего GSM-вызова (call waiting) без разрушения активного аудио, запрет набора цифр из хостнеймов/аккаунтов и строгая очистка `P-Asserted-Identity`.
+  - **Гигиена и инварианты:** нормализация CRLF → LF, расширение `tools/check_invariants.py` на 54 файла (включая `build.sh`, `setup.sh`, `gradlew`, `app/build.gradle.kts`, `GatewayService.kt`, `GsmCallManager.kt`, `SmsReceiver.kt`, `testPjsip`, `testLegacy`).
+- **Критерии приёмки:**
+  - `.\tools\Dev.ps1 check` — PASS (`54` файла, `2/2` host C++ теста);
+  - `./native/build-pjsip.sh --target=linux-test` — PASS (`3/3`, включая живые UDP-тесты фильтра);
+  - `./native/build-pjsip.sh --target=android` (с `ANDROID_NDK_HOME`) — PASS (`libpjsua2.so` + `libc++_shared.so`);
+  - `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug` — PASS (`35/35` pjsip + `34/34` legacy);
+  - `extractNativeLibs=false`, `zipalign -c -v 4` OK, `dexdump` подтверждает отсутствие legacy SIP/RTP классов в `app-pjsip-debug.apk`.
+
 ---
 
 ## Этап 2 — Выделение `GsmAudioEngine` и подключение GSM-звука через PJMEDIA (`planned`)

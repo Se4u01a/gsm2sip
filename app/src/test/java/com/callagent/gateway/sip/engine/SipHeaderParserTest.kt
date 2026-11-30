@@ -64,10 +64,40 @@ class SipHeaderParserTest {
   }
 
   @Test
+  fun neverDialsDigitsFromHostNamesOrAccountNamesOrMmiCodes() {
+    for (uri in listOf(
+      "sip:192.0.2.10:5060", "sip:pbx2.example;transport=tcp",
+      "sip:desk42@pbx.example", "sip:12+3@pbx.example",
+      "sip:*132#@pbx.example", "sip:*#06#@pbx.example"
+    )) {
+      val invite = "INVITE $uri SIP/2.0\r\nX-GSM-Forward: desk5\r\n\r\n"
+      assertNull(uri, SipHeaderParser.parseIncomingInvite(invite, "gateway").destinationNumber)
+    }
+    assertNull(SipHeaderParser.normalizeDialable("*132#"))
+    assertNull(SipHeaderParser.normalizeDialable("*#06#"))
+    assertEquals("+123", SipHeaderParser.normalizeDialable("<sips:+123@pbx.example>"))
+    assertEquals("+123", SipHeaderParser.extractSipUser("\"sip:desk42\" <tel:+123>"))
+    assertEquals("+79161234567", SipHeaderParser.extractSipUser("\"A<B\" <sip:+79161234567@pbx.example>"))
+  }
+
+  @Test
   fun buildsOutgoingPAssertedIdentityForNormalAndAnonymousCallers() {
     assertEquals(
       "<sip:+79161234567@172.16.10.113>",
       SipHeaderParser.buildPAssertedIdentityValue("+7 916 123-45-67", "172.16.10.113")
+    )
+    // Strips unescaped SIP delimiters ('#', '*') and non-leading '+' / non-ASCII digits.
+    assertEquals(
+      "<sip:+7916123@172.16.10.113>",
+      SipHeaderParser.buildPAssertedIdentityValue("+7916#12+3*", "172.16.10.113")
+    )
+    assertEquals(
+      "<sip:anonymous@anonymous.invalid>",
+      SipHeaderParser.buildPAssertedIdentityValue("+#*", "172.16.10.113")
+    )
+    assertEquals(
+      "<sip:anonymous@anonymous.invalid>",
+      SipHeaderParser.buildPAssertedIdentityValue("\u0661\u0662\u0663", "172.16.10.113")
     )
     assertEquals(
       "<sip:anonymous@anonymous.invalid>",

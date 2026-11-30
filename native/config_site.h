@@ -38,6 +38,11 @@
 #undef PJMEDIA_HAS_SPEEX_CODEC
 #define PJMEDIA_HAS_SPEEX_CODEC 0
 
+/* The digital GSM path uses no acoustic echo canceller. PJMEDIA otherwise
+ * references the Speex AEC even when configure omits the Speex objects. */
+#undef PJMEDIA_HAS_SPEEX_AEC
+#define PJMEDIA_HAS_SPEEX_AEC 0
+
 #undef PJMEDIA_HAS_ILBC_CODEC
 #define PJMEDIA_HAS_ILBC_CODEC 0
 

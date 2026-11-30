@@ -51,6 +51,8 @@ import java.net.InetAddress
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -75,6 +77,8 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class PjSipEngine : SipEngine {
 
+  private val controlLock = Any()
+  private var controlShutdown = false
   private val controlExecutor: ScheduledExecutorService =
     Executors.newSingleThreadScheduledExecutor { r ->
       Thread(r, "sip-control").apply { isDaemon = true }
@@ -83,30 +87,67 @@ class PjSipEngine : SipEngine {
   private val started = AtomicBoolean(false)
   private val stopping = AtomicBoolean(false)
   private val backoff = RegistrationBackoffPolicy()
-  private val nextIncomingGen = AtomicLong(100_000L)
+  private val nextDialogGeneration = AtomicLong()
 
   @Volatile
   override var listener: SipEngine.Listener? = null
+
   @Volatile
   private var registeredFlag: Boolean = false
+
   @Volatile
   private var activeConfig: SipConfig? = null
+
+  @Volatile
+  private var serverDnsResolved: Boolean = false
 
   override val isRegistered: Boolean get() = registeredFlag
   override val username: String get() = activeConfig?.username.orEmpty()
   override val serverDomain: String get() = activeConfig?.server.orEmpty()
 
-  // Strong references owned exclusively by sip-control thread.
+  // Strong references owned by sip-control thread; toneGenerator is @Volatile for worker reads.
   private var endpoint: Endpoint? = null
   private var logWriter: GatewayLogWriter? = null
   private var account: GatewayAccount? = null
+
+  @Volatile
   private var toneGenerator: ToneGenerator? = null
   private val activeCalls = ConcurrentHashMap<Int, GatewayCall>()
 
   @Volatile
   private var pendingRegRetry: ScheduledFuture<*>? = null
+
   @Volatile
   private var pendingIpChange: ScheduledFuture<*>? = null
+
+  private fun executeOnControl(action: () -> Unit): Boolean = synchronized(controlLock) {
+    if (controlShutdown || stopping.get()) return false
+    try {
+      controlExecutor.execute(action)
+      true
+    } catch (_: RejectedExecutionException) {
+      false
+    }
+  }
+
+  private fun <T> submitOnControl(task: Callable<T>): Future<T>? = synchronized(controlLock) {
+    if (controlShutdown || stopping.get()) return null
+    try {
+      controlExecutor.submit(task)
+    } catch (_: RejectedExecutionException) {
+      null
+    }
+  }
+
+  private fun scheduleOnControl(delayMs: Long, action: () -> Unit): ScheduledFuture<*>? =
+    synchronized(controlLock) {
+      if (controlShutdown || stopping.get()) return null
+      try {
+        controlExecutor.schedule(action, delayMs, TimeUnit.MILLISECONDS)
+      } catch (_: RejectedExecutionException) {
+        null
+      }
+    }
 
   override fun start(config: SipConfig) {
     val validation = SipConfigValidator.validate(config)
@@ -127,9 +168,9 @@ class PjSipEngine : SipEngine {
     activeConfig = normalized
     stopping.set(false)
 
-    val future = controlExecutor.submit(Callable<Unit> {
+    val future = submitOnControl(Callable<Unit> {
       startOnControlThread(normalized)
-    })
+    }) ?: throw IllegalStateException("PjSipEngine control executor already shut down")
     try {
       future.get(START_TIMEOUT_MS, TimeUnit.MILLISECONDS)
     } catch (e: Exception) {
@@ -149,15 +190,29 @@ class PjSipEngine : SipEngine {
     pendingIpChange?.cancel(false)
     pendingIpChange = null
 
+    val stopFuture = synchronized(controlLock) {
+      if (controlShutdown) {
+        null
+      } else {
+        controlShutdown = true
+        try {
+          controlExecutor.submit { stopOnControlThread() }
+        } catch (_: RejectedExecutionException) {
+          null
+        }
+      }
+    }
     try {
-      controlExecutor.submit { stopOnControlThread() }
-        .get(STOP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+      stopFuture?.get(STOP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
     } catch (e: Exception) {
       Log.w(TAG, "Error during PJSIP stop: ${e.message}")
     } finally {
       started.set(false)
       registeredFlag = false
-      controlExecutor.shutdown()
+      synchronized(controlLock) {
+        controlShutdown = true
+        controlExecutor.shutdown()
+      }
     }
   }
 
@@ -166,9 +221,10 @@ class PjSipEngine : SipEngine {
     pendingRegRetry?.cancel(false)
     pendingRegRetry = null
     backoff.reset()
-    controlExecutor.execute {
+    executeOnControl {
       ensureThreadRegistered()
-      val acc = account ?: return@execute
+      activeConfig?.server?.let { refreshAllowedServerIps(it) }
+      val acc = account ?: return@executeOnControl
       try {
         emitLog("Manual registration retry triggered")
         acc.setRegistration(true)
@@ -183,16 +239,13 @@ class PjSipEngine : SipEngine {
     if (!started.get() || stopping.get()) return
     pendingIpChange?.cancel(false)
     // Coalesce bursty Android ConnectivityManager callbacks (1.5 s debounce).
-    pendingIpChange = controlExecutor.schedule({
-      if (!started.get() || stopping.get()) return@schedule
+    pendingIpChange = scheduleOnControl(IP_CHANGE_DEBOUNCE_MS) {
+      if (!started.get() || stopping.get()) return@scheduleOnControl
       ensureThreadRegistered()
-      val ep = endpoint ?: return@schedule
-      val cfg = activeConfig ?: return@schedule
+      val ep = endpoint ?: return@scheduleOnControl
+      val cfg = activeConfig ?: return@scheduleOnControl
       try {
-        val ips = resolveServerIps(cfg.server)
-        if (ips.isNotEmpty()) {
-          PjSipNativeBridge.updateAllowedServerIps(ips)
-        }
+        val ips = refreshAllowedServerIps(cfg.server)
         emitLog("Network IP change -> PJSIP handleIpChange (server IPs=${ips.joinToString()})")
         val param = IpChangeParam()
         param.restartListener = true
@@ -202,17 +255,18 @@ class PjSipEngine : SipEngine {
         Log.w(TAG, "handleIpChange failed: ${e.message}")
         emitLog("WARN: handleIpChange failed: ${e.message}")
       }
-    }, IP_CHANGE_DEBOUNCE_MS, TimeUnit.MILLISECONDS)
+    }
   }
 
-  override fun makeCall(targetNumber: String, callerNumber: String?, generation: Long): SipCallHandle? {
+  override fun makeCall(targetNumber: String, callerNumber: String?): SipCallHandle? {
     if (!started.get() || stopping.get()) return null
     return try {
-      controlExecutor.submit(Callable<SipCallHandle?> {
+      val future = submitOnControl(Callable<SipCallHandle?> {
         ensureThreadRegistered()
         val acc = account ?: return@Callable null
         val cfg = activeConfig ?: return@Callable null
 
+        val generation = nextDialogGeneration.incrementAndGet()
         val call = GatewayCall(acc, PJSUA_INVALID_ID, generation)
         val prm = CallOpParam(true)
         prm.opt.audioCount = 1L
@@ -240,7 +294,8 @@ class PjSipEngine : SipEngine {
         call.boundCallId = callId
         activeCalls[callId] = call
         SipCallHandle(callId = callId, generation = generation)
-      }).get(OP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+      }) ?: return null
+      future.get(OP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
     } catch (e: Exception) {
       Log.e(TAG, "makeCall failed: ${e.message}", e)
       emitLog("ERROR: makeCall failed: ${e.message}")
@@ -322,17 +377,20 @@ class PjSipEngine : SipEngine {
     epCfg.medConfig.ecTailLen = 0L
     epCfg.medConfig.sndAutoCloseTime = -1
 
+    // Endpoint::libDestroy releases LogConfig::writer, including on init failure.
+    writer.swigReleaseOwnership()
     ep.libInit(epCfg)
     ensureThreadRegistered()
 
     // Install C++ pre-transaction SIP filter BEFORE creating transports so zero
     // unfiltered packets can ever reach the transaction layer.
-    val serverIps = resolveServerIps(cfg.server)
+    val (serverIps, resolved) = resolveServerIps(cfg.server)
+    serverDnsResolved = resolved
     val filterRc = PjSipNativeBridge.installSipFilter(serverIps)
     if (filterRc != 0) {
       throw IllegalStateException("installSipFilter failed with status $filterRc")
     }
-    emitLog("SIP filter installed (allowed server IPs: ${serverIps.joinToString()})")
+    emitLog("SIP filter installed (allowed server IPs: ${serverIps.joinToString()}, dnsResolved=$resolved)")
 
     val udpCfg = TransportConfig()
     udpCfg.port = cfg.localPort.toLong()
@@ -354,6 +412,7 @@ class PjSipEngine : SipEngine {
 
     // Persistent 440 Hz tone generator for Stage 1 testing (no GSM audio yet).
     val tg = ToneGenerator()
+    toneGenerator = tg
     tg.createToneGenerator(16000L, 1L)
     val td = ToneDesc()
     td.freq1 = 440.toShort()
@@ -364,14 +423,12 @@ class PjSipEngine : SipEngine {
     val tones = ToneDescVector()
     tones.add(td)
     tg.play(tones, true)
-    toneGenerator = tg
 
     val accCfg = buildAccountConfig(cfg)
     val acc = GatewayAccount()
-    acc.create(accCfg)
     account = acc
-
     started.set(true)
+    acc.create(accCfg)
     emitLog(
       "PJSIP 2.18 started: localPort=${cfg.localPort} (UDP+TCP), " +
         "server=${cfg.server}:${cfg.port}, stage1Audio=${cfg.stage1AudioMode}"
@@ -384,6 +441,10 @@ class PjSipEngine : SipEngine {
 
     for ((_, call) in activeCalls) {
       try {
+        call.disconnectStage1Audio()
+      } catch (_: Exception) {
+      }
+      try {
         call.hangup(CallOpParam(false))
       } catch (_: Exception) {
       }
@@ -391,14 +452,14 @@ class PjSipEngine : SipEngine {
     }
     activeCalls.clear()
 
-    toneGenerator?.let { tg ->
+    val tg = toneGenerator
+    toneGenerator = null
+    if (tg != null) {
       try {
-        tg.stop()
         tg.delete()
       } catch (_: Exception) {
       }
     }
-    toneGenerator = null
 
     try {
       PjSipNativeBridge.destroyAudioPorts()
@@ -433,13 +494,8 @@ class PjSipEngine : SipEngine {
     }
     endpoint = null
 
-    logWriter?.let { w ->
-      try {
-        w.delete()
-      } catch (_: Exception) {
-      }
-    }
     logWriter = null
+    serverDnsResolved = false
   }
 
   private fun buildAccountConfig(cfg: SipConfig): AccountConfig {
@@ -487,11 +543,15 @@ class PjSipEngine : SipEngine {
     emitLog("Codecs configured: PCMA(255), PCMU(250), G722(245); all others disabled")
   }
 
-  private fun resolveServerIps(server: String): List<String> {
+  private fun resolveServerIps(server: String): Pair<List<String>, Boolean> {
     val out = LinkedHashSet<String>()
+    var resolved = false
     try {
       for (addr in InetAddress.getAllByName(server)) {
-        addr.hostAddress?.let { out.add(it) }
+        addr.hostAddress?.let {
+          out.add(it)
+          resolved = true
+        }
       }
     } catch (e: Exception) {
       Log.w(TAG, "DNS resolution for $server failed: ${e.message}")
@@ -499,7 +559,20 @@ class PjSipEngine : SipEngine {
     if (out.isEmpty()) {
       out.add(server.trim())
     }
-    return out.toList()
+    return out.toList() to resolved
+  }
+
+  private fun refreshAllowedServerIps(server: String): List<String> {
+    val (ips, resolved) = resolveServerIps(server)
+    if (resolved) {
+      val wasResolved = serverDnsResolved
+      serverDnsResolved = true
+      PjSipNativeBridge.updateAllowedServerIps(ips)
+      if (!wasResolved) {
+        emitLog("SIP filter allowed server IPs updated after DNS recovery: ${ips.joinToString()}")
+      }
+    }
+    return ips
   }
 
   private fun ensureThreadRegistered() {
@@ -511,12 +584,12 @@ class PjSipEngine : SipEngine {
 
   private fun postCallOp(handle: SipCallHandle, opName: String, block: (GatewayCall) -> Unit) {
     if (!started.get() || stopping.get()) return
-    controlExecutor.execute {
+    executeOnControl {
       ensureThreadRegistered()
       val call = activeCalls[handle.callId]
       if (call == null || call.generation != handle.generation) {
         Log.d(TAG, "$opName ignored — call ${handle.callId} (gen ${handle.generation}) not active")
-        return@execute
+        return@executeOnControl
       }
       try {
         block(call)
@@ -531,17 +604,18 @@ class PjSipEngine : SipEngine {
     pendingRegRetry?.cancel(false)
     val delayMs = backoff.nextDelayMs()
     emitLog("Scheduling registration retry #${backoff.attempts()} in ${delayMs / 1000}s")
-    pendingRegRetry = controlExecutor.schedule({
-      if (stopping.get() || !started.get()) return@schedule
+    pendingRegRetry = scheduleOnControl(delayMs) {
+      if (stopping.get() || !started.get()) return@scheduleOnControl
       ensureThreadRegistered()
-      val acc = account ?: return@schedule
+      activeConfig?.server?.let { refreshAllowedServerIps(it) }
+      val acc = account ?: return@scheduleOnControl
       try {
         acc.setRegistration(true)
       } catch (e: Exception) {
         Log.w(TAG, "Scheduled registration retry failed: ${e.message}")
         scheduleRegistrationRetryLocked()
       }
-    }, delayMs, TimeUnit.MILLISECONDS)
+    }
   }
 
   private fun safeDeleteCall(call: GatewayCall) {
@@ -585,11 +659,20 @@ class PjSipEngine : SipEngine {
         pendingRegRetry = null
         backoff.reset()
         emitLog("SIP REGISTERED ($code $reason, expires=${exp}s)")
+        // If DNS failed transiently at startup, refresh allowed server IPs now that
+        // REGISTER succeeded so incoming SIP requests from FreeSWITCH are not 403'd.
+        if (!serverDnsResolved) {
+          val server = activeConfig?.server
+          if (!server.isNullOrBlank()) {
+            executeOnControl {
+              ensureThreadRegistered()
+              refreshAllowedServerIps(server)
+            }
+          }
+        }
       } else {
         emitLog("SIP registration state: $code $reason (expires=${exp}s)")
-        if (!stopping.get()) {
-          controlExecutor.execute { scheduleRegistrationRetryLocked() }
-        }
+        executeOnControl { scheduleRegistrationRetryLocked() }
       }
 
       listener?.onRegistrationChanged(
@@ -604,7 +687,7 @@ class PjSipEngine : SipEngine {
 
     override fun onIncomingCall(prm: OnIncomingCallParam) {
       val callId = prm.callId
-      val gen = nextIncomingGen.incrementAndGet()
+      val gen = nextDialogGeneration.incrementAndGet()
       val call = GatewayCall(this, callId, gen)
       call.boundCallId = callId
       activeCalls[callId] = call
@@ -636,10 +719,10 @@ class PjSipEngine : SipEngine {
 
     @Volatile
     var boundCallId: Int = callId
-    @Volatile
+    private val stage1AudioLock = Any()
     private var connectedStage1Slot: Int = -1
-    @Volatile
     private var connectedStage1Rate: Int = 16000
+    private var connectedStage1Media: AudioMedia? = null
 
     override fun onCallState(prm: OnCallStateParam) {
       val ci: CallInfo = try {
@@ -670,11 +753,10 @@ class PjSipEngine : SipEngine {
       if (ci.state == pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED) {
         listener?.onCallEnded(SipCallEndInfo(handle, statusCode, reason))
         // NEVER delete this Call synchronously inside onCallState; post to sip-control.
-        controlExecutor.execute {
+        executeOnControl {
           ensureThreadRegistered()
-          disconnectStage1Audio()
-          if (activeCalls[id] === this@GatewayCall) {
-            activeCalls.remove(id)
+          if (activeCalls.remove(id, this@GatewayCall)) {
+            disconnectStage1Audio()
           }
           safeDeleteCall(this@GatewayCall)
         }
@@ -761,35 +843,86 @@ class PjSipEngine : SipEngine {
     }
 
     private fun connectStage1Audio(am: AudioMedia, slot: Int, clockRateHz: Int) {
-      val mode = activeConfig?.stage1AudioMode ?: Stage1AudioMode.TONE
-      disconnectStage1Audio()
-      connectedStage1Slot = slot
-      connectedStage1Rate = if (clockRateHz == 8000) 8000 else 16000
-
-      when (mode) {
-        Stage1AudioMode.TONE -> {
-          toneGenerator?.startTransmit(am)
+      synchronized(stage1AudioLock) {
+        if (stopping.get()) {
+          try {
+            am.delete()
+          } catch (_: Exception) {
+          }
+          return
         }
+        val mode = activeConfig?.stage1AudioMode ?: Stage1AudioMode.TONE
+        disconnectStage1AudioLocked()
+        connectedStage1Slot = slot
+        connectedStage1Rate = if (clockRateHz == 8000) 8000 else 16000
 
-        Stage1AudioMode.LOOPBACK -> {
-          am.startTransmit(am)
-        }
+        when (mode) {
+          Stage1AudioMode.TONE -> {
+            toneGenerator?.startTransmit(am)
+            connectedStage1Media = am
+          }
 
-        Stage1AudioMode.SILENCE -> {
-          PjSipNativeBridge.resetAudioSession(connectedStage1Rate, generation.toInt(), true)
-          PjSipNativeBridge.connectAudioPortToCall(connectedStage1Rate, slot)
+          Stage1AudioMode.LOOPBACK -> {
+            am.startTransmit(am)
+            connectedStage1Media = am
+          }
+
+          Stage1AudioMode.SILENCE -> {
+            try {
+              am.delete()
+            } catch (_: Exception) {
+            }
+            PjSipNativeBridge.resetAudioSession(connectedStage1Rate, generation.toInt(), true)
+            PjSipNativeBridge.connectAudioPortToCall(connectedStage1Rate, slot)
+          }
         }
       }
     }
 
-    private fun disconnectStage1Audio() {
+    fun disconnectStage1Audio() {
+      synchronized(stage1AudioLock) {
+        disconnectStage1AudioLocked()
+      }
+    }
+
+    private fun disconnectStage1AudioLocked() {
       val slot = connectedStage1Slot
-      if (slot < 0) return
+      val media = connectedStage1Media
+      if (slot < 0 && media == null) return
       connectedStage1Slot = -1
+      connectedStage1Media = null
       val mode = activeConfig?.stage1AudioMode ?: Stage1AudioMode.TONE
-      if (mode == Stage1AudioMode.SILENCE) {
+      when (mode) {
+        Stage1AudioMode.TONE -> {
+          if (media != null && !stopping.get()) {
+            try {
+              toneGenerator?.stopTransmit(media)
+            } catch (_: Exception) {
+            }
+          }
+        }
+
+        Stage1AudioMode.LOOPBACK -> {
+          if (media != null && !stopping.get()) {
+            try {
+              media.stopTransmit(media)
+            } catch (_: Exception) {
+            }
+          }
+        }
+
+        Stage1AudioMode.SILENCE -> {
+          if (slot >= 0) {
+            try {
+              PjSipNativeBridge.disconnectAudioPortFromCall(connectedStage1Rate, slot)
+            } catch (_: Exception) {
+            }
+          }
+        }
+      }
+      if (media != null) {
         try {
-          PjSipNativeBridge.disconnectAudioPortFromCall(connectedStage1Rate, slot)
+          media.delete()
         } catch (_: Exception) {
         }
       }

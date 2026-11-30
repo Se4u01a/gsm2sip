@@ -4,8 +4,15 @@
 #include <pjsua-lib/pjsua.h>
 #include <pjsua2.hpp>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <thread>
 #include <vector>
@@ -22,6 +29,90 @@ void expect(bool cond, const char* expr, int line) {
 }
 
 #define EXPECT(expr) expect((expr), #expr, __LINE__)
+
+int parsePortFromHostPort(const std::string& hostPort) {
+    const size_t colon = hostPort.rfind(':');
+    if (colon == std::string::npos) {
+        return -1;
+    }
+    try {
+        return std::stoi(hostPort.substr(colon + 1));
+    } catch (...) {
+        return -1;
+    }
+}
+
+std::string sendUdpSipAndRecv(int targetPort, const std::string& packetTemplate, int timeoutMs) {
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return "";
+    }
+
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    local.sin_port = 0;
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
+        ::close(fd);
+        return "";
+    }
+
+    socklen_t localLen = sizeof(local);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&local), &localLen) != 0) {
+        ::close(fd);
+        return "";
+    }
+    const int clientPort = static_cast<int>(::ntohs(local.sin_port));
+
+    std::string packet = packetTemplate;
+    const std::string placeholder = "{CLIENT_PORT}";
+    size_t pos = 0;
+    while ((pos = packet.find(placeholder, pos)) != std::string::npos) {
+        packet.replace(pos, placeholder.size(), std::to_string(clientPort));
+    }
+
+    timeval tv{};
+    tv.tv_sec = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    sockaddr_in dest{};
+    dest.sin_family = AF_INET;
+    dest.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    dest.sin_port = ::htons(static_cast<uint16_t>(targetPort));
+
+    const ssize_t sent = ::sendto(
+        fd, packet.data(), packet.size(), 0,
+        reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
+    if (sent < 0) {
+        ::close(fd);
+        return "";
+    }
+
+    char buf[4096];
+    const ssize_t n = ::recvfrom(fd, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
+    ::close(fd);
+    if (n <= 0) {
+        return "";
+    }
+    return std::string(buf, static_cast<size_t>(n));
+}
+
+std::string extractAllowHeaderLine(const std::string& sipResponse) {
+    size_t pos = 0;
+    while (pos < sipResponse.size()) {
+        size_t end = sipResponse.find("\r\n", pos);
+        if (end == std::string::npos) {
+            end = sipResponse.size();
+        }
+        const std::string line = sipResponse.substr(pos, end - pos);
+        if (line.rfind("Allow:", 0) == 0 || line.rfind("allow:", 0) == 0) {
+            return line;
+        }
+        pos = end + 2;
+    }
+    return "";
+}
 
 } // namespace
 
@@ -46,21 +137,72 @@ int main() {
         ep.libInit(epCfg);
 
         // Install custom pre-transaction SIP filter BEFORE creating transports.
-        const int filterRc = gsm2sip::installSipFilter({"127.0.0.1"});
+        // Start with a non-loopback IP so loopback UDP packets exercise foreign-IP filtering.
+        const int filterRc = gsm2sip::installSipFilter({"192.0.2.10"});
         EXPECT(filterRc == PJ_SUCCESS);
         EXPECT(gsm2sip::isSipFilterInstalled());
         EXPECT(pjsip_cfg()->endpt.use_compact_form == PJ_TRUE);
 
         pj::TransportConfig udpCfg;
+        udpCfg.boundAddress = "127.0.0.1";
         udpCfg.port = 0; // Ephemeral port for deterministic host testing
-        ep.transportCreate(PJSIP_TRANSPORT_UDP, udpCfg);
+        const pj::TransportId udpId = ep.transportCreate(PJSIP_TRANSPORT_UDP, udpCfg);
+        const int udpPort = parsePortFromHostPort(ep.transportGetInfo(udpId).localName);
+        EXPECT(udpPort > 0);
 
         pj::TransportConfig tcpCfg;
+        tcpCfg.boundAddress = "127.0.0.1";
         tcpCfg.port = 0;
         ep.transportCreate(PJSIP_TRANSPORT_TCP, tcpCfg);
 
         ep.libStart();
         ep.audDevManager().setNullDev();
+
+        // Live UDP security filter verification against real PJSIP transport:
+        // 1. Foreign OPTIONS -> stateless 403 Forbidden.
+        const std::string foreignOptions =
+            "OPTIONS sip:gateway@127.0.0.1:" + std::to_string(udpPort) + " SIP/2.0\r\n"
+            "Via: SIP/2.0/UDP 127.0.0.1:{CLIENT_PORT};rport;branch=z9hG4bK-foreign-opt\r\n"
+            "Max-Forwards: 70\r\n"
+            "From: <sip:scanner@192.0.2.99>;tag=scan1\r\n"
+            "To: <sip:gateway@127.0.0.1>\r\n"
+            "Call-ID: foreign-opt-1@127.0.0.1\r\n"
+            "CSeq: 1 OPTIONS\r\n"
+            "Content-Length: 0\r\n\r\n";
+        const std::string resp403 = sendUdpSipAndRecv(udpPort, foreignOptions, 1500);
+        EXPECT(resp403.find("SIP/2.0 403") != std::string::npos);
+
+        // 2. Foreign ACK -> silently dropped (RFC 3261: never respond to ACK).
+        const std::string foreignAck =
+            "ACK sip:gateway@127.0.0.1:" + std::to_string(udpPort) + " SIP/2.0\r\n"
+            "Via: SIP/2.0/UDP 127.0.0.1:{CLIENT_PORT};rport;branch=z9hG4bK-foreign-ack\r\n"
+            "Max-Forwards: 70\r\n"
+            "From: <sip:scanner@192.0.2.99>;tag=scan2\r\n"
+            "To: <sip:gateway@127.0.0.1>;tag=none\r\n"
+            "Call-ID: foreign-ack-1@127.0.0.1\r\n"
+            "CSeq: 1 ACK\r\n"
+            "Content-Length: 0\r\n\r\n";
+        const std::string respAck = sendUdpSipAndRecv(udpPort, foreignAck, 250);
+        EXPECT(respAck.empty());
+
+        // 3. Allowed-IP SIP MESSAGE -> 405 Method Not Allowed with Allow header without MESSAGE.
+        gsm2sip::updateAllowedServerIps({"127.0.0.1"});
+        const std::string allowedMessage =
+            "MESSAGE sip:gateway@127.0.0.1:" + std::to_string(udpPort) + " SIP/2.0\r\n"
+            "Via: SIP/2.0/UDP 127.0.0.1:{CLIENT_PORT};rport;branch=z9hG4bK-msg-405\r\n"
+            "Max-Forwards: 70\r\n"
+            "From: <sip:freeswitch@127.0.0.1>;tag=fs1\r\n"
+            "To: <sip:gateway@127.0.0.1>\r\n"
+            "Call-ID: allowed-msg-1@127.0.0.1\r\n"
+            "CSeq: 1 MESSAGE\r\n"
+            "Content-Type: text/plain\r\n"
+            "Content-Length: 4\r\n\r\n"
+            "ping";
+        const std::string resp405 = sendUdpSipAndRecv(udpPort, allowedMessage, 1500);
+        EXPECT(resp405.find("SIP/2.0 405") != std::string::npos);
+        const std::string allowLine = extractAllowHeaderLine(resp405);
+        EXPECT(!allowLine.empty());
+        EXPECT(allowLine.find("MESSAGE") == std::string::npos);
 
         // Verify compile-time codec policy: ONLY PCMA, PCMU, G722 present.
         bool hasPcma = false;
@@ -135,11 +277,11 @@ int main() {
         port8k.destroy();
         port16k.destroy();
 
-        gsm2sip::updateAllowedServerIps({"172.16.10.113"});
-        gsm2sip::uninstallSipFilter();
-        EXPECT(!gsm2sip::isSipFilterInstalled());
-
+        // Intentionally destroy Endpoint WITHOUT calling uninstallSipFilter() to verify
+        // that pjsip_module::unload clears g_installed so subsequent Endpoint restarts
+        // always re-register the security filter.
         ep.libDestroy();
+        EXPECT(!gsm2sip::isSipFilterInstalled());
     } catch (const pj::Error& err) {
         std::fprintf(stderr, "PJ::Error: %s\n", err.info().c_str());
         return 1;

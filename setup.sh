@@ -37,6 +37,9 @@ install_system_packages() {
 
     apt-get install -y -qq \
         openjdk-17-jdk \
+        build-essential \
+        swig \
+        file \
         curl \
         unzip \
         zip \
@@ -97,12 +100,14 @@ install_sdk_packages() {
         "platform-tools" \
         "platforms;android-34" \
         "build-tools;34.0.0" \
+        "ndk;26.3.11579264" \
         > /dev/null 2>&1
 
     log "Android SDK packages installed:"
     echo "  - platform-tools (adb)"
     echo "  - platforms;android-34"
     echo "  - build-tools;34.0.0"
+    echo "  - ndk;26.3.11579264"
 }
 
 # ── 4. Gradle wrapper ───────────────────────────────

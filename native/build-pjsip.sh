@@ -19,7 +19,7 @@ TARGET_ABI="arm64-v8a"
 APP_PLATFORM="android-26"
 
 TARGET=""
-JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
+JOBS="${PJSIP_JOBS:-${JOBS:-$(nproc 2>/dev/null || echo 4)}}"
 
 usage() {
     cat <<EOF
@@ -61,9 +61,13 @@ fi
 
 ensure_pjsip_source() {
     local dest_dir="$1"
-    local cache_dir="${SCRIPT_DIR}/.deps/pjproject"
+    local cache_dir="${PJPROJECT_DIR:-${SCRIPT_DIR}/.deps/pjproject}"
 
     if [[ ! -d "${cache_dir}/.git" ]]; then
+        if [[ -n "${PJPROJECT_DIR:-}" ]]; then
+            echo "ERROR: PJPROJECT_DIR must point to a local PJPROJECT clone" >&2
+            exit 1
+        fi
         echo "=== Cloning PJPROJECT ${PJSIP_TAG} into ${cache_dir} ==="
         mkdir -p "${SCRIPT_DIR}/.deps"
         git clone --branch "${PJSIP_TAG}" --depth 1 "${PJSIP_REPO}" "${cache_dir}"
@@ -78,7 +82,8 @@ ensure_pjsip_source() {
 
     if [[ ! -d "${dest_dir}/.git" ]]; then
         echo "=== Preparing clean PJPROJECT workspace at ${dest_dir} ==="
-        git clone --local "${cache_dir}" "${dest_dir}"
+        mkdir -p "$(dirname "${dest_dir}")"
+        git clone --no-hardlinks "${cache_dir}" "${dest_dir}"
     fi
 
     git -C "${dest_dir}" checkout --force "${PJSIP_COMMIT}"
@@ -96,6 +101,8 @@ ensure_pjsip_source() {
 CONFIGURE_COMMON_FLAGS=(
     --disable-video
     --disable-ssl
+    --disable-libsrtp
+    --disable-android-mediacodec
     --disable-libwebrtc
     --disable-opencore-amr
     --disable-silk
@@ -150,12 +157,14 @@ build_android() {
     echo "Using SWIG: $(swig -version | grep -i 'SWIG Version' | head -n 1)"
 
     if [[ -z "${ANDROID_NDK_ROOT:-}" ]]; then
-        if [[ -n "${ANDROID_SDK_ROOT:-}" && -d "${ANDROID_SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}" ]]; then
+        if [[ -n "${ANDROID_NDK_HOME:-}" && -d "${ANDROID_NDK_HOME}" ]]; then
+            export ANDROID_NDK_ROOT="${ANDROID_NDK_HOME}"
+        elif [[ -n "${ANDROID_SDK_ROOT:-}" && -d "${ANDROID_SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}" ]]; then
             export ANDROID_NDK_ROOT="${ANDROID_SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}"
         elif [[ -n "${ANDROID_HOME:-}" && -d "${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" ]]; then
             export ANDROID_NDK_ROOT="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}"
         else
-            echo "ERROR: ANDROID_NDK_ROOT is not set and NDK ${ANDROID_NDK_VERSION} not found" >&2
+            echo "ERROR: ANDROID_NDK_ROOT/ANDROID_NDK_HOME is not set and NDK ${ANDROID_NDK_VERSION} not found" >&2
             exit 1
         fi
     fi
@@ -250,18 +259,18 @@ build_android() {
         nm_tool="$(find "${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt" -name llvm-nm -type f 2>/dev/null | head -n 1 || true)"
     fi
 
-    if [[ -n "${nm_tool}" ]]; then
-        echo "=== Verifying exported JNI symbols in ${out_so} ==="
-        "${nm_tool}" -D --defined-only "${out_so}" | grep -q "JNI_OnLoad" || {
-            echo "ERROR: JNI_OnLoad not exported in ${out_so}" >&2
-            exit 1
-        }
-        "${nm_tool}" -D --defined-only "${out_so}" | grep -q "Java_org_pjsip_gsm2sip_Gsm2SipJni_nativeSelfTest" || {
-            echo "ERROR: Gsm2SipJni_nativeSelfTest not exported in ${out_so}" >&2
-            exit 1
-        }
-        echo "Verified exported JNI symbols (JNI_OnLoad + Java_org_pjsip_gsm2sip_Gsm2SipJni_*)"
+    if [[ -z "${nm_tool}" ]]; then
+        echo "ERROR: nm is required to verify JNI exports" >&2
+        exit 1
     fi
+    local exports="${obj_dir}/jni-exports.txt"
+    "${nm_tool}" -D --defined-only "${out_so}" > "${exports}"
+    for symbol in JNI_OnLoad Java_org_pjsip_gsm2sip_Gsm2SipJni_nativeSelfTest; do
+        if ! grep -Eq "[[:space:]]${symbol}(@.*)?$" "${exports}"; then
+            echo "ERROR: ${symbol} not exported in ${out_so}" >&2
+            exit 1
+        fi
+    done
 
     echo "=== Android PJSIP 2.18 build complete (${target_arch}) ==="
     ls -lh "${out_so}" "${out_jni_dir}/libc++_shared.so"

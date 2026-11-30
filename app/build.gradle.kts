@@ -6,6 +6,7 @@ plugins {
 android {
     namespace = "com.callagent.gateway"
     compileSdk = 34
+    ndkVersion = "26.3.11579264"
 
     defaultConfig {
         applicationId = "com.callagent.gateway"
@@ -79,10 +80,26 @@ android {
     }
 }
 
+// Keep the rollback sources at their original paths until Stage 5. The common
+// service now depends only on the runtime contract provided by each flavor.
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    if (name.startsWith("compilePjsip")) {
+        exclude(
+            "**/gateway/sip/*.kt",
+            "**/gateway/bridge/CallOrchestrator.kt",
+            "**/gateway/rtp/RtpSession.kt",
+            "**/gateway/rtp/Srtp.kt",
+            "**/gateway/rtp/G722Codec.kt",
+            "**/gateway/net/StunClient.kt"
+        )
+    }
+}
+
 dependencies {
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("com.google.android.material:material:1.11.0")
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
     testImplementation("junit:junit:4.13.2")
+    "testPjsipImplementation"("org.robolectric:robolectric:4.12.2")
 }

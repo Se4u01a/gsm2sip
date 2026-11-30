@@ -6,8 +6,8 @@
 #   sudo ./setup.sh    # run once to install JDK, Android SDK, etc.
 #
 # Usage:
-#   ./build.sh          # Build debug APK + Magisk module
-#   ./build.sh release  # Build release APK + Magisk module
+#   ./build.sh                 # Build PJSIP debug APK + Magisk module
+#   ./build.sh release legacy  # Build legacy release APK + Magisk module
 #
 set -e
 
@@ -102,31 +102,24 @@ check_gradle_wrapper() {
 # ── Build APK ────────────────────────────────────────
 
 build_apk() {
-    local BUILD_TYPE="${1:-debug}"
+    local build_type="$1" flavor="$2"
+    local apk_path="app/build/outputs/apk/$flavor/$build_type/app-$flavor-$build_type.apk"
     echo ""
-    echo "=== Building $BUILD_TYPE APK ==="
+    echo "=== Building $flavor $build_type APK ==="
     echo ""
 
-    if [ "$BUILD_TYPE" = "release" ]; then
-        ./gradlew assembleRelease --no-daemon
-        # Signed via the "shared" signingConfig, so the output is app-release.apk
-        # rather than app-release-unsigned.apk.  An unsigned APK is rejected by
-        # PackageManager with INSTALL_PARSE_FAILED_NO_CERTIFICATES and is
-        # useless in the priv-app module, which is what the old path produced.
-        APK_PATH="app/build/outputs/apk/release/app-release.apk"
-        [ -f "$APK_PATH" ] || APK_PATH="app/build/outputs/apk/release/app-release-unsigned.apk"
-    else
-        ./gradlew assembleDebug --no-daemon
-        APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+    if [ "$flavor" = pjsip ]; then
+        ./native/build-pjsip.sh --target=android
     fi
+    ./gradlew "assemble${flavor^}${build_type^}" --no-daemon
 
-    if [ -f "$APK_PATH" ]; then
+    if [ -f "$apk_path" ]; then
         echo ""
-        echo "APK built: $APK_PATH"
-        cp "$APK_PATH" "$SCRIPT_DIR/gateway.apk"
+        echo "APK built: $apk_path"
+        cp "$apk_path" "$SCRIPT_DIR/gateway.apk"
         echo "Copied to: $SCRIPT_DIR/gateway.apk"
     else
-        echo "ERROR: APK not found at $APK_PATH"
+        echo "ERROR: APK not found at $apk_path"
         exit 1
     fi
 }
@@ -235,19 +228,21 @@ install_to_device() {
         return 0
     fi
 
-    local COUNT
-    COUNT=$(adb devices 2>/dev/null | grep -c "device$")
-    if [ "${COUNT:-0}" -gt 1 ]; then
+    local devices=()
+    if command -v adb >/dev/null; then
+        mapfile -t devices < <(adb devices | awk '$2 == "device" { print $1 }')
+    fi
+    if [ "${#devices[@]}" -gt 1 ]; then
         echo ""
-        echo "$COUNT devices connected — refusing to guess which one to install to."
+        echo "${#devices[@]} devices connected — refusing to guess which one to install to."
         echo "Install explicitly:  adb -s <serial> install -r gateway.apk"
         return 0
     fi
 
-    if command -v adb &>/dev/null && adb devices 2>/dev/null | grep -q "device$"; then
+    if [ "${#devices[@]}" -eq 1 ]; then
         echo ""
         echo "=== Device detected — installing ==="
-        adb install -r "$SCRIPT_DIR/gateway.apk"
+        adb -s "${devices[0]}" install -r "$SCRIPT_DIR/gateway.apk"
         echo "APK installed."
         echo ""
         echo "To install Magisk module:"
@@ -266,12 +261,17 @@ install_to_device() {
 echo "=== SIP-GSM Gateway Build ==="
 echo ""
 
+BUILD_TYPE="${1:-debug}"
+FLAVOR="${2:-pjsip}"
+if [[ $# -gt 2 || ! "$BUILD_TYPE" =~ ^(debug|release)$ || ! "$FLAVOR" =~ ^(pjsip|legacy)$ ]]; then
+    echo "Usage: $0 [debug|release] [pjsip|legacy]" >&2
+    exit 2
+fi
 check_java
 check_android_sdk
 check_gradle_wrapper
 
-BUILD_TYPE="${1:-debug}"
-build_apk "$BUILD_TYPE"
+build_apk "$BUILD_TYPE" "$FLAVOR"
 build_magisk
 install_to_device
 

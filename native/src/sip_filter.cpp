@@ -21,6 +21,7 @@ pj_status_t stripMessageFromAllowInTx(pjsip_tx_data* tdata) {
     pjsip_hdr* hdr = static_cast<pjsip_hdr*>(
         pjsip_msg_find_hdr(tdata->msg, PJSIP_H_ALLOW, nullptr));
     while (hdr) {
+        pjsip_hdr* nextHdr = hdr->next;
         auto* allow = reinterpret_cast<pjsip_allow_hdr*>(hdr);
         unsigned writeIdx = 0;
         for (unsigned i = 0; i < allow->count; ++i) {
@@ -34,13 +35,16 @@ pj_status_t stripMessageFromAllowInTx(pjsip_tx_data* tdata) {
             ++writeIdx;
         }
         allow->count = writeIdx;
+        if (allow->count == 0) {
+            pj_list_erase(hdr);
+            modified = true;
+        }
 
-        hdr = hdr->next;
-        if (hdr == &tdata->msg->hdr) {
+        if (nextHdr == &tdata->msg->hdr) {
             break;
         }
         hdr = static_cast<pjsip_hdr*>(
-            pjsip_msg_find_hdr(tdata->msg, PJSIP_H_ALLOW, hdr));
+            pjsip_msg_find_hdr(tdata->msg, PJSIP_H_ALLOW, nextHdr));
     }
 
     if (modified) {
@@ -128,6 +132,13 @@ pj_status_t onTxResponse(pjsip_tx_data* tdata) {
     return stripMessageFromAllowInTx(tdata);
 }
 
+pj_status_t onUnload() {
+    // Per PJSIP sip_endpoint.c::unload_module(), module MUST NOT touch mod->id here;
+    // PJSIP clears endpt->modules[mod->id] and resets mod->id = -1 after unload() returns.
+    g_installed.store(false, std::memory_order_release);
+    return PJ_SUCCESS;
+}
+
 pjsip_module g_filterModule = {
     nullptr, nullptr,                               // prev, next
     {const_cast<char*>("mod-gsm2sip-filter"), 18},  // name
@@ -136,7 +147,7 @@ pjsip_module g_filterModule = {
     nullptr,                                        // load
     nullptr,                                        // start
     nullptr,                                        // stop
-    nullptr,                                        // unload
+    &onUnload,                                      // unload
     &onRxRequest,                                   // on_rx_request
     nullptr,                                        // on_rx_response
     &onTxRequest,                                   // on_tx_request
@@ -180,7 +191,6 @@ void uninstallSipFilter() {
     pjsip_endpoint* endpt = pjsua_get_pjsip_endpt();
     if (endpt && g_filterModule.id >= 0) {
         pjsip_endpt_unregister_module(endpt, &g_filterModule);
-        g_filterModule.id = -1;
     }
 }
 

@@ -109,14 +109,28 @@ object GsmCallManager {
 
     fun onCallAdded(call: Call, service: InCallService) {
         inCallService = service
+        val number = call.details?.handle?.schemeSpecificPart ?: "unknown"
+        val existing = activeCall
+        val hasLiveCall = existing != null && existing !== call && activeCallState != Call.STATE_DISCONNECTED
+        if (hasLiveCall) {
+            Log.i(TAG, "Secondary GSM call added while primary call is active (state=${call.state}, number=$number)")
+            if (call.state == Call.STATE_RINGING) {
+                val l = listener
+                if (l != null) {
+                    l.onIncomingGsmCall(call, number)
+                } else {
+                    rejectCall(call)
+                }
+            }
+            return
+        }
+
         activeCall = call
         activeCallState = call.state
         lastDisconnectCause = null
         // Release the previous call's object; the dedupe only needs to span
         // one call's own disconnect.
         endedCall = null
-
-        val number = call.details?.handle?.schemeSpecificPart ?: "unknown"
 
         when (call.state) {
             Call.STATE_RINGING -> {
@@ -134,6 +148,7 @@ object GsmCallManager {
             }
             Call.STATE_DIALING, Call.STATE_CONNECTING -> {
                 Log.i(TAG, "Outgoing GSM call to $number")
+                listener?.onGsmCallStateChanged(call, call.state)
             }
             Call.STATE_ACTIVE -> {
                 Log.i(TAG, "GSM call active: $number")
@@ -194,8 +209,13 @@ object GsmCallManager {
     }
 
     fun onCallRemoved(call: Call) {
+        val current = activeCall
+        if (current != null && current !== call) {
+            Log.i(TAG, "Ignoring removal of secondary GSM call while primary call is active")
+            return
+        }
         Log.i(TAG, "GSM call removed")
-        if (activeCall == call) {
+        if (current === call) {
             activeCall = null
             activeCallState = Call.STATE_DISCONNECTED
         }
@@ -204,6 +224,22 @@ object GsmCallManager {
     }
 
     fun onCallStateChanged(call: Call, state: Int) {
+        val current = activeCall
+        if (current != null && current !== call) {
+            if (state == Call.STATE_RINGING) {
+                val number = call.details?.handle?.schemeSpecificPart ?: "unknown"
+                Log.i(TAG, "Secondary GSM call ringing: $number (via state change)")
+                val l = listener
+                if (l != null) {
+                    l.onIncomingGsmCall(call, number)
+                } else {
+                    rejectCall(call)
+                }
+            } else {
+                Log.d(TAG, "Ignoring state=$state for secondary GSM call while primary call is active")
+            }
+            return
+        }
         activeCallState = state
 
         when (state) {
@@ -386,6 +422,10 @@ object GsmCallManager {
         outboundCid: String? = null,
         headless: Boolean = false,
     ): Boolean {
+        if (isMmiCode(destination)) {
+            Log.e(TAG, "Refusing to placeCall for MMI/USSD dial string: $destination")
+            return false
+        }
         Log.i(TAG, "Making GSM call to $destination (outbound CID=${outboundCid ?: "none"})")
         val uri = Uri.fromParts("tel", destination, null)
         val telecom = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager

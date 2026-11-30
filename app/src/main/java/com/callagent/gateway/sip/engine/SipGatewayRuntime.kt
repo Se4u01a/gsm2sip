@@ -1,5 +1,15 @@
 package com.callagent.gateway.sip.engine
 
+enum class BridgeState {
+  IDLE, GSM_RINGING, GSM_ANSWERED, SIP_CALLING, SIP_RINGING, BRIDGED, GSM_DIALING, TEARING_DOWN
+}
+
+interface BridgeListener {
+  fun onStateChanged(state: BridgeState, info: String)
+  fun onError(error: String)
+  fun onRtpStats(stats: String)
+}
+
 /**
  * Facade separating GatewayService from the concrete SIP stack compiled into the APK.
  *
@@ -13,6 +23,13 @@ interface SipGatewayRuntime {
   val bridgeStateName: String
   val isCallActive: Boolean
   val isMonitoring: Boolean
+
+  /**
+   * True when the runtime manages its own registration retry backoff and IP changes
+   * in-place (PJSIP) without needing GatewayService to tear down and recreate the
+   * entire engine on ConnectivityManager capability updates.
+   */
+  val managesOwnRegistrationBackoff: Boolean
 
   fun start()
   fun stop()

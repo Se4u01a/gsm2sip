@@ -10,6 +10,7 @@ import android.util.Log
 import com.callagent.gateway.service.CallLogEntry
 import com.callagent.gateway.service.CallLogStore
 import com.callagent.gateway.service.GatewayService
+import com.callagent.gateway.service.SipGatewayRuntimeFactory
 
 /**
  * Incoming SMS on any SIM, on its way to the SIP server.
@@ -59,7 +60,7 @@ class SmsReceiver : BroadcastReceiver() {
 
         // Written to disk before anything is attempted: this broadcast is the
         // only copy of the message we will ever get.
-        SmsStore.add(context, sms)
+        if (SipGatewayRuntimeFactory.supportsSipMessages) SmsStore.add(context, sms)
         // On arrival, not on forward: the message happened whether or not the
         // server is reachable, and the traffic list is a record of what the
         // gateway saw.
@@ -76,9 +77,9 @@ class SmsReceiver : BroadcastReceiver() {
                 parts = parts.size
             )
         )
-        Log.i(TAG, "SMS from $sender (${parts.size} part(s), sub=$subId slot=$slot) queued as ${sms.id}")
+        Log.i(TAG, "Incoming SMS recorded (${parts.size} part(s), sub=$subId slot=$slot)")
 
-        GatewayService.deliverQueuedSms(context)
+        if (SipGatewayRuntimeFactory.supportsSipMessages) GatewayService.deliverQueuedSms(context)
     }
 
     /** Slot, carrier and own number for the subscription that received it. */

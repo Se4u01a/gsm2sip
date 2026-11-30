@@ -2,7 +2,8 @@ package com.callagent.gateway.service
 
 import android.content.Context
 import android.net.Network
-import com.callagent.gateway.bridge.CallOrchestrator
+import com.callagent.gateway.sip.engine.BridgeListener
+import com.callagent.gateway.sip.engine.BridgeState
 import com.callagent.gateway.pjsip.PjCallOrchestrator
 import com.callagent.gateway.pjsip.PjSipEngine
 import com.callagent.gateway.sip.engine.SipConfig
@@ -16,6 +17,7 @@ import com.callagent.gateway.sip.engine.Stage1AudioMode
  * SipClient / SipCall / SipBuilder / RtpSession / StunClient.
  */
 object SipGatewayRuntimeFactory {
+  const val supportsSipMessages = false
 
   fun create(
     service: GatewayService,
@@ -25,7 +27,7 @@ object SipGatewayRuntimeFactory {
     password: String,
     localIp: String,
     @Suppress("UNUSED_PARAMETER") activeNetwork: Network?,
-    orchestratorListener: CallOrchestrator.OrchestratorListener,
+    orchestratorListener: BridgeListener,
     logCallback: (String) -> Unit,
     @Suppress("UNUSED_PARAMETER") onConnectionLost: () -> Unit
   ): SipGatewayRuntime {
@@ -64,8 +66,9 @@ object SipGatewayRuntimeFactory {
       override val isRegistered: Boolean get() = engine.isRegistered
       override val bridgeStateName: String get() = orchestrator.bridgeState.name
       override val isCallActive: Boolean
-        get() = orchestrator.bridgeState != CallOrchestrator.BridgeState.IDLE
+        get() = orchestrator.bridgeState != BridgeState.IDLE
       override val isMonitoring: Boolean get() = orchestrator.isMonitoring
+      override val managesOwnRegistrationBackoff: Boolean = true
 
       override fun start() {
         orchestrator.start()

@@ -8,6 +8,9 @@ import com.callagent.gateway.net.StunClient
 import com.callagent.gateway.sip.SipBuilder
 import com.callagent.gateway.sip.SipClient
 import com.callagent.gateway.sip.engine.SipGatewayRuntime
+import com.callagent.gateway.sip.engine.BridgeListener
+import com.callagent.gateway.sip.engine.BridgeState
+import java.util.UUID
 
 /**
  * Flavor `legacy` runtime factory.
@@ -16,6 +19,7 @@ import com.callagent.gateway.sip.engine.SipGatewayRuntime
  * so the legacy APK remains 100% intact for rollback until Stage 5 cleanup.
  */
 object SipGatewayRuntimeFactory {
+  const val supportsSipMessages = true
 
   private const val TAG = "LegacySipRuntime"
 
@@ -27,7 +31,7 @@ object SipGatewayRuntimeFactory {
     password: String,
     localIp: String,
     activeNetwork: Network?,
-    orchestratorListener: CallOrchestrator.OrchestratorListener,
+    orchestratorListener: BridgeListener,
     logCallback: (String) -> Unit,
     onConnectionLost: () -> Unit
   ): SipGatewayRuntime {
@@ -69,9 +73,32 @@ object SipGatewayRuntimeFactory {
       srtpRequested = prefs.getBoolean("srtp_enabled", false)
     )
     val orch = CallOrchestrator(service, sip)
-    orch.listener = orchestratorListener
+    orch.listener = object : CallOrchestrator.OrchestratorListener {
+      override fun onStateChanged(state: CallOrchestrator.BridgeState, info: String) =
+        orchestratorListener.onStateChanged(BridgeState.valueOf(state.name), info)
+
+      override fun onError(error: String) = orchestratorListener.onError(error)
+      override fun onRtpStats(stats: String) = orchestratorListener.onRtpStats(stats)
+    }
     sip.logListener = { msg -> logCallback("SIP: $msg") }
-    sip.onSmsRequest = { m -> service.onSmsSendRequest(m) }
+    sip.onSmsRequest = { msg ->
+      // Retransmissions without X-SMS-Id retain the same transaction identity.
+      val id = msg.header("x-sms-id")?.trim()?.takeIf { it.isNotEmpty() }
+        ?: msg.callId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+          "sip-" + UUID.nameUUIDFromBytes("$it ${msg.cseq}".toByteArray())
+        }
+      service.onSmsSendRequest(
+        SmsSendRequest(
+          contentType = msg.contentType,
+          target = msg.header("x-sms-to") ?: msg.requestUri?.let(msg::extractUser)
+          ?: msg.to?.let(msg::extractUser),
+          text = msg.body,
+          id = id,
+          subId = msg.header("x-sms-sim-sub")?.trim()?.toIntOrNull(),
+          slot = msg.header("x-sms-sim-slot")?.trim()?.toIntOrNull()
+        )
+      )
+    }
     sip.onConnectionLost = onConnectionLost
 
     return object : SipGatewayRuntime {
@@ -81,6 +108,7 @@ object SipGatewayRuntimeFactory {
       override val isCallActive: Boolean
         get() = orch.bridgeState != CallOrchestrator.BridgeState.IDLE
       override val isMonitoring: Boolean get() = orch.isMonitoring
+      override val managesOwnRegistrationBackoff: Boolean = false
 
       override fun start() {
         orch.start()

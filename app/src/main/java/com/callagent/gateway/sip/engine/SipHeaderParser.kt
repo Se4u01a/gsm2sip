@@ -59,8 +59,16 @@ object SipHeaderParser {
     if (isAnonymous) {
       return "<sip:anonymous@anonymous.invalid>"
     }
-    val safeUser = cleanCaller.filter { it.isDigit() || it == '+' || it == '*' || it == '#' }
-    if (safeUser.isEmpty()) {
+    // RFC 3261 SIP userinfo: ASCII digits with optional leading '+' only (never unescaped '#').
+    val safeUser = buildString {
+      for (ch in cleanCaller) {
+        when {
+          ch in '0'..'9' -> append(ch)
+          ch == '+' && isEmpty() -> append(ch)
+        }
+      }
+    }
+    if (!safeUser.any { it in '0'..'9' }) {
       return "<sip:anonymous@anonymous.invalid>"
     }
     return "<sip:$safeUser@${serverHost.trim()}>"
@@ -122,40 +130,40 @@ object SipHeaderParser {
   }
 
   fun extractSipUser(headerOrUri: String): String? {
-    val s = headerOrUri.trim()
-    val uriStart = s.indexOf("sip:", ignoreCase = true)
-      .takeIf { it >= 0 }
-      ?: s.indexOf("sips:", ignoreCase = true).takeIf { it >= 0 }
-      ?: s.indexOf("tel:", ignoreCase = true).takeIf { it >= 0 }
-      ?: return null
-
-    val afterScheme = s.substring(s.indexOf(':', uriStart) + 1)
-    val endIdx = afterScheme.indexOfAny(charArrayOf('@', ';', '>', ' ', '\t', '?'))
-    val rawUser = if (endIdx >= 0) afterScheme.substring(0, endIdx) else afterScheme
-    val trimmed = rawUser.trim()
-    return trimmed.takeIf { it.isNotEmpty() }
+    val trimmed = headerOrUri.trim()
+    val lt = trimmed.lastIndexOf('<')
+    val uri = if (lt >= 0) {
+      val gt = trimmed.indexOf('>', lt + 1)
+      if (gt > lt) trimmed.substring(lt + 1, gt).trim() else trimmed.substring(lt + 1).trim()
+    } else {
+      trimmed
+    }
+    val address = uri.substringAfter(':', "").substringBefore('?').substringBefore(';')
+    val user = when (uri.substringBefore(':').lowercase()) {
+      "sip", "sips" -> address.substringBefore('@', "")
+      "tel" -> address
+      else -> return null
+    }
+    return user.takeIf { it.isNotEmpty() }
   }
 
   fun normalizeDialable(raw: String): String? {
     val s = raw.trim()
     if (s.isEmpty() || s.lowercase() in ANONYMOUS_TOKENS) return null
     // Extract SIP user if a full SIP URI was passed in X-GSM-Forward
-    val candidate = if (s.contains("sip:", ignoreCase = true) || s.contains("tel:", ignoreCase = true)) {
-      extractSipUser(s) ?: return null
-    } else {
-      s
-    }
+    val candidate = extractSipUser(s) ?: s
+    // Reject MMI/USSD strings ('*' / '#') so they can never reach TelecomManager.placeCall().
     val cleaned = buildString {
       for ((idx, ch) in candidate.withIndex()) {
         when {
-          ch.isDigit() -> append(ch)
+          ch in '0'..'9' -> append(ch)
           ch == '+' && idx == 0 -> append(ch)
-          ch == '*' || ch == '#' -> append(ch)
           ch == '-' || ch == ' ' || ch == '(' || ch == ')' -> {} // strip formatting
+          else -> return null
         }
       }
     }
-    // Must contain at least one digit
-    return cleaned.takeIf { it.any { c -> c.isDigit() } }
+    // Must contain at least one ASCII digit
+    return cleaned.takeIf { it.any { c -> c in '0'..'9' } }
   }
 }

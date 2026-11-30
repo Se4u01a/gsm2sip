@@ -10,7 +10,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# Directories and files owned by the PJSIP migration & engineering scaffold.
+# Directories and files owned or actively maintained during the PJSIP migration.
 MANAGED_FILES = [
     "AGENTS.md",
     ".gitattributes",
@@ -19,6 +19,13 @@ MANAGED_FILES = [
     ".githooks/pre-commit",
     "tools/check_invariants.py",
     "tools/Dev.ps1",
+    "build.sh",
+    "setup.sh",
+    "gradlew",
+    "app/build.gradle.kts",
+    "app/src/main/java/com/callagent/gateway/service/GatewayService.kt",
+    "app/src/main/java/com/callagent/gateway/gsm/GsmCallManager.kt",
+    "app/src/main/java/com/callagent/gateway/sms/SmsReceiver.kt",
 ]
 
 MANAGED_DIRS = [
@@ -29,6 +36,8 @@ MANAGED_DIRS = [
     "app/src/test/java/com/callagent/gateway/sip/engine",
     "app/src/pjsip",
     "app/src/legacy",
+    "app/src/testPjsip",
+    "app/src/testLegacy",
 ]
 
 NATIVE_TOP_FILES = [
@@ -45,7 +54,7 @@ TEXT_EXTS = {
     ".txt", ".map",
 }
 TEXT_NAMES = {
-    "Dockerfile", "CMakeLists.txt", "pre-commit",
+    "Dockerfile", "CMakeLists.txt", "pre-commit", "gradlew",
     ".gitignore", ".gitattributes", ".editorconfig",
 }
 
@@ -114,8 +123,8 @@ def check_file_hygiene(errors: list[str]) -> int:
 
 
 def check_architecture_boundaries(errors: list[str]) -> None:
-    # 1. No org.pjsip.* imports outside app/src/pjsip/
-    for base in ("app/src/main", "app/src/legacy", "app/src/test"):
+    # 1. No org.pjsip.* imports outside app/src/pjsip/ and app/src/testPjsip/
+    for base in ("app/src/main", "app/src/legacy", "app/src/test", "app/src/testLegacy"):
         d = ROOT / base
         if not d.is_dir():
             continue
