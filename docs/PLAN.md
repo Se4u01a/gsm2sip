@@ -34,19 +34,19 @@
   - исходники legacy-стека не изменены.
 
 ### 1.2. Нативный C++-слой и сборка PJSIP 2.18 (`FrameQueue`, `GsmAudioPort`, SIP-фильтр, JNI, `build-pjsip.sh`)
-- **Статус:** `TODO`
+- **Статус:** `DONE`
 - **Зависимости:** `1.1`
 - **Цель:** реализовать воспроизводимую сборку PJSIP 2.18 (`bd4a7189`), lock-free SPSC-очереди кадров PCM 20 мс, `GsmAudioPort` для PJMEDIA (8/16 кГц), модуль-фильтр SIP (`PJSIP_MOD_PRIORITY_TSX_LAYER - 1`) и JNI-мост, линкуемый в единую `libpjsua2.so`, с автотестами.
 - **Изменения:**
   - `native/config_site.h` (G.711/G.722, resample ON, без видео, без TLS/SRTP, `PJMEDIA_SDP_NEG_PREFER_REMOTE_CODEC_ORDER=1`);
   - `native/src/frame_queue.hpp` (SPSC lock-free без `pjlib`, тишина при пустой очереди, поколения, контроль clock drift со сбросом тихого кадра, счётчики и флаг `wasEmpty`);
-  - `native/src/sip_filter_policy.hpp` и `native/src/sip_filter.cpp` (403 stateless не с IP сервера, молчаливое поглощение чужого ACK, 405 с `Allow` без `MESSAGE` на входящий `MESSAGE`, вычищение `MESSAGE` из исходящего `Allow`);
+  - `native/src/sip_filter_policy.hpp` и `native/src/sip_filter.cpp` (403 stateless не с IP сервера, молчаливое поглощение чужого ACK, 405 с `Allow` без `MESSAGE` на входящий `MESSAGE`, вычищение `MESSAGE` из исходящего `Allow`, `use_compact_form = PJ_TRUE`);
   - `native/src/gsm_audio_port.hpp/.cpp` (`pjmedia_port` + `pj::AudioMedia` через `registerMediaPort2`, `on_destroy` по group lock);
-  - `native/src/gsm2sip_jni.cpp` (JNI для `nativeSelfTest`, фильтра и `DirectByteBuffer` очередей, регистрация через `RegisterNatives` / совместимость с `pjsua2jni.map`);
-  - `native/build-pjsip.sh` (цели `--target=linux-test` и `--target=android` для `arm64-v8a`, `APP_PLATFORM=android-26`);
+  - `native/src/gsm2sip_jni.cpp` (JNI в пакете `org.pjsip.gsm2sip.Gsm2SipJni` для совместимости с `pjsua2jni.map` и без дублирования `JNI_OnLoad`);
+  - `native/build-pjsip.sh` (цели `--target=linux-test` и `--target=android` для `arm64-v8a`, `APP_PLATFORM=android-26`, верификация коммита `bd4a7189...`);
   - `native/CMakeLists.txt` и `native/tests/` (`test_frame_queue.cpp`, `test_sip_filter_policy.cpp`, `test_pjsip_integration.cpp`).
 - **Критерии приёмки:**
-  - host C++ тесты (`test_frame_queue`, `test_sip_filter_policy`) собираются с `-Wall -Wextra -Werror` и проходят 100%;
+  - host C++ тесты (`test_frame_queue`, `test_sip_filter_policy`) собираются с `-Wall -Wextra -Werror -Wpedantic` и проходят 100%;
   - `.\tools\Dev.ps1 check` запускает инварианты + сборку + все host C++ тесты и проходит без ошибок;
   - `native/build-pjsip.sh` верифицирует точный коммит `bd4a7189d83d94237b6f42f3b8274664dbe6ff94` и поддерживает сборку Linux-тестов и Android `arm64-v8a`.
 
@@ -55,9 +55,9 @@
 - **Зависимости:** `1.2`
 - **Цель:** ввести чистый интерфейс `SipEngine` без утечки типов PJSUA2, реализовать доменные правила протокола (запрет TLS/SRTP в MVP, PAI/X-GSM-Forward/484, backoff регистрации 15 с..5 мин, DTMF отсев по timestamp, раздельная готовность медиа/200) и реализацию `PjSipEngine` + сборку одного SIP-стека в APK через Gradle product flavor `pjsip` (не изменяя и не удаляя legacy-стек).
 - **Изменения:**
-  - `com.callagent.gateway.sip.engine`: `SipEngine.kt`, `SipModels.kt`, `SipConfigValidator.kt`, `SipHeaderParser.kt`, `RegistrationBackoffPolicy.kt`, `DtmfTimestampTracker.kt`, `CallMediaReadinessTracker.kt`;
-  - `app/src/pjsip/`: `PjSipNativeBridge.kt`, `PjSipEngine.kt` (выделенный поток `sip-control` с `libRegisterThread`, явный `delete()`, null-dev, `sndAutoCloseTime=-1`, `textCount=0`, кодеки PCMA/PCMU/G722, 603 на REFER, отказ от Replaces, тон/эхо для Этапа 1), `SipGatewayRuntime.kt` (подключение к `GatewayService` без правки legacy-стека);
-  - `app/src/legacy/`: `SipGatewayRuntime.kt` (делегирует существующим `SipClient`/`CallOrchestrator` без изменений их логики);
+  - `com.callagent.gateway.sip.engine`: `SipEngine.kt`, `SipModels.kt`, `SipConfigValidator.kt`, `SipHeaderParser.kt`, `RegistrationBackoffPolicy.kt`, `DtmfTimestampTracker.kt`, `CallMediaReadinessTracker.kt`, `SipGatewayRuntime.kt`;
+  - `app/src/pjsip/`: `Gsm2SipJni.kt`, `PjSipNativeBridge.kt`, `PjSipEngine.kt`, `PjCallOrchestrator.kt`, `SipGatewayRuntimeFactory.kt`;
+  - `app/src/legacy/`: `SipGatewayRuntimeFactory.kt` (делегирует существующим `SipClient`/`CallOrchestrator` без изменений их логики);
   - `app/build.gradle.kts`: flavor dimension `sipStack` (`pjsip`, `legacy`), `packaging.jniLibs.useLegacyPackaging = false` (`extractNativeLibs=false`), ABI `arm64-v8a` для `pjsip`;
   - JVM unit-тесты в `app/src/test/java/com/callagent/gateway/sip/engine/`.
 - **Критерии приёмки:**

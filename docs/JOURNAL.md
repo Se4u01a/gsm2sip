@@ -38,3 +38,23 @@
 
 ### Фактически запущенные проверки
 - `.\tools\Dev.ps1 check` — PASS (`INVARIANTS OK (13 files checked in 22 ms)`, native C++ host tests skipped until 1.2).
+
+## 2026-11-30 — Этап 1.2: Нативный C++-слой и сборка PJSIP 2.18
+
+### Контекст и факты
+- Из локально клонированного PJPROJECT 2.18 (`bd4a7189`) сверены реальные контракты upstream:
+  - `pjlib/src/pj/os_core_unix.c` уже экспортирует `JNI_OnLoad` — дублировать его нельзя;
+  - `pjsip-apps/src/swig/pjsua2jni.map` экспортирует только `JNI_On*;` и `Java_org_pjsip_*;`, поэтому JNI-класс `org.pjsip.gsm2sip.Gsm2SipJni` экспортируется из единой `libpjsua2.so` без патчей upstream;
+  - в `pjmedia/signatures.h` используется `PJMEDIA_SIG_CLASS_APP('g', 's', 'm')` (а не `PJMEDIA_PORT_SIG`), а `PJSUA2_RAISE_ERROR` завязан на неквалифицированные `Error`/`string`/`THIS_FILE`, поэтому в `gsm_audio_port.cpp` используется прямой `throw pj::Error(...)`;
+  - `Endpoint::codecEnum2()` возвращает `std::vector<CodecInfo>` по значению (`CodecInfoVector2`).
+
+### Что сделано и принятые решения
+- Реализованы `native/config_site.h`, `native/src/frame_queue.hpp`, `native/src/sip_filter_policy.hpp`, `native/src/sip_filter.hpp/.cpp`, `native/src/gsm_audio_port.hpp/.cpp`, `native/src/gsm2sip_jni.cpp`.
+- Реализованы `native/build-pjsip.sh` (изолированные рабочие копии `pjproject-linux` и `pjproject-android`, верификация SHA `bd4a7189...`, единая `libpjsua2.so` с проверкой экспорта через `nm -D`) и `native/CMakeLists.txt` (C++17, `-Wall -Wextra -Werror -Wpedantic`, `CMAKE_EXPORT_COMPILE_COMMANDS=ON`).
+- Написаны автотесты `native/tests/test_frame_queue.cpp` (7 наборов, включая многопоточные lossless и drift-drop стрессы), `native/tests/test_sip_filter_policy.cpp` (4 набора) и `native/tests/test_pjsip_integration.cpp` (для Linux-сборки с PJPROJECT 2.18).
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS:
+  - `INVARIANTS OK (26 files checked in 18 ms)`
+  - CMake/Ninja сборка `test_frame_queue` и `test_sip_filter_policy` без предупреждений
+  - `ctest --output-on-failure`: `100% tests passed out of 2` (`frame_queue` 0.07 s, `sip_filter_policy` 0.01 s).
