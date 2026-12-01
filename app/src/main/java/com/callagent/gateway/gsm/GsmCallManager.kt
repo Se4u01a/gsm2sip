@@ -20,7 +20,11 @@ import android.util.Log
 import com.callagent.gateway.DeviceProfile
 import com.callagent.gateway.RootShell
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * GSM call manager: answers/makes/hangs up GSM calls, tracks state.
@@ -632,22 +636,166 @@ object GsmCallManager {
     /** Run mixer discovery once on first audio bridge setup. */
     @Volatile private var discoveryDone = false
 
-    /** Latches completion of the latest VolEnforce / batchMixerSetup pass. */
-    @Volatile private var mixerSetupLatch: CountDownLatch? = null
+    enum class MixerSetupWaitResult {
+        COMPLETED,
+        TIMED_OUT,
+        FAILED,
+        NOT_NEEDED
+    }
+
+    internal class MixerCommandSerializer(
+        threadName: String = "GsmMixer"
+    ) {
+        private val generation = AtomicLong(0L)
+        private val executor: ScheduledExecutorService =
+            ScheduledThreadPoolExecutor(1) { r ->
+                Thread(r, threadName).apply { isDaemon = true }
+            }.apply {
+                setExecuteExistingDelayedTasksAfterShutdownPolicy(false)
+                removeOnCancelPolicy = true
+            }
+        private val stateLock = Any()
+        private var pendingSetupFuture: ScheduledFuture<*>? = null
+        private var currentLatch: CountDownLatch? = null
+        private var currentResult: MixerSetupWaitResult = MixerSetupWaitResult.NOT_NEEDED
+
+        fun currentGeneration(): Long = generation.get()
+
+        fun scheduleSetup(
+            delayMs: Long,
+            setupRequired: Boolean,
+            setupAction: () -> Boolean,
+            postVerify: (() -> Unit)? = null
+        ): Long {
+            val gen = generation.incrementAndGet()
+            val latch = CountDownLatch(1)
+            synchronized(stateLock) {
+                pendingSetupFuture?.cancel(false)
+                currentLatch?.countDown()
+                currentLatch = latch
+                currentResult = if (setupRequired) {
+                    MixerSetupWaitResult.TIMED_OUT
+                } else {
+                    MixerSetupWaitResult.NOT_NEEDED
+                }
+            }
+            val task = Runnable {
+                var ok = false
+                var stale = false
+                try {
+                    if (generation.get() != gen) {
+                        stale = true
+                        return@Runnable
+                    }
+                    ok = setupAction()
+                } finally {
+                    synchronized(stateLock) {
+                        if (currentLatch === latch) {
+                            currentResult = when {
+                                stale -> MixerSetupWaitResult.NOT_NEEDED
+                                !setupRequired -> MixerSetupWaitResult.NOT_NEEDED
+                                ok -> MixerSetupWaitResult.COMPLETED
+                                else -> MixerSetupWaitResult.FAILED
+                            }
+                        }
+                    }
+                    latch.countDown()
+                }
+                if (!stale && ok && postVerify != null && generation.get() == gen) {
+                    postVerify()
+                }
+            }
+            val future = executor.schedule(task, delayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+            synchronized(stateLock) {
+                if (generation.get() == gen) {
+                    pendingSetupFuture = future
+                } else {
+                    future.cancel(false)
+                }
+            }
+            return gen
+        }
+
+        fun submitCallCommand(expectedGen: Long, action: () -> Unit) {
+            executor.execute {
+                if (generation.get() != expectedGen) return@execute
+                action()
+            }
+        }
+
+        fun scheduleRestore(restoreAction: () -> Unit): Long {
+            val restoreGen = generation.incrementAndGet()
+            synchronized(stateLock) {
+                pendingSetupFuture?.cancel(false)
+                pendingSetupFuture = null
+                currentResult = MixerSetupWaitResult.NOT_NEEDED
+                currentLatch?.countDown()
+                currentLatch = null
+            }
+            executor.execute {
+                if (generation.get() != restoreGen) return@execute
+                restoreAction()
+            }
+            return restoreGen
+        }
+
+        fun awaitSetup(timeoutMs: Long): MixerSetupWaitResult {
+            val latch = synchronized(stateLock) { currentLatch } ?: return MixerSetupWaitResult.NOT_NEEDED
+            val finished = if (timeoutMs <= 0L) {
+                latch.count == 0L
+            } else {
+                try {
+                    latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return MixerSetupWaitResult.TIMED_OUT
+                }
+            }
+            if (!finished) return MixerSetupWaitResult.TIMED_OUT
+            return synchronized(stateLock) {
+                if (currentLatch === latch) currentResult else MixerSetupWaitResult.NOT_NEEDED
+            }
+        }
+
+        internal fun shutdown() {
+            executor.shutdownNow()
+        }
+    }
+
+    private val mixerSerializer = MixerCommandSerializer("GsmMixer")
+
+    /** Current mixer generation token, incremented on each call setup and restore. */
+    fun currentMixerGeneration(): Long = mixerSerializer.currentGeneration()
 
     /**
-     * Wait until the latest [configureAudioBridge] VolEnforce pass (including
-     * [batchMixerSetup]) has completed, or up to [timeoutMs].
-     * Returns true if no setup is pending or it finished before the timeout.
+     * Wait until the latest [configureAudioBridge] critical mixer setup pass has
+     * completed, or up to [timeoutMs]. Diagnostic readback runs outside this wait.
      */
+    fun awaitMixerSetupResult(timeoutMs: Long): MixerSetupWaitResult =
+        mixerSerializer.awaitSetup(timeoutMs)
+
+    /** Backwards-compatible boolean wrapper around [awaitMixerSetupResult]. */
     fun awaitMixerSetup(timeoutMs: Long): Boolean {
-        val latch = mixerSetupLatch ?: return true
-        if (timeoutMs <= 0L) return latch.count == 0L
-        return try {
-            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            false
+        val result = awaitMixerSetupResult(timeoutMs)
+        return result == MixerSetupWaitResult.COMPLETED || result == MixerSetupWaitResult.NOT_NEEDED
+    }
+
+    /**
+     * Execute a call-scoped ALSA mixer command (e.g. `mixerCaptureCmd` or
+     * `mixerIncallMusicCmd`) strictly serialized behind [batchMixerSetup] on the
+     * same mixer thread, automatically skipped if the call has already ended.
+     */
+    fun submitCallMixerCommand(expectedGen: Long, label: String, resolvedCmd: String) {
+        if (resolvedCmd.isEmpty()) return
+        mixerSerializer.submitCallCommand(expectedGen) {
+            try {
+                val out = RootShell.execForOutput(resolvedCmd, timeoutMs = 8_000L)
+                if (out.isNotBlank()) {
+                    Log.i(TAG, "Mixer $label: $out")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Mixer $label failed: ${e.message}")
+            }
         }
     }
 
@@ -718,20 +866,19 @@ object GsmCallManager {
                     }
                     enforceVolumes(am)
 
-                    // Delay mixer/volume setup until speaker route change settles.
-                    val latch = CountDownLatch(1)
-                    mixerSetupLatch?.countDown()
-                    mixerSetupLatch = latch
-                    Thread({
-                        try {
-                            Thread.sleep(profile.routeChangeDelayMs)
+                    // Delay and serialize critical mixer/volume setup on GsmMixer so
+                    // stale setups cannot outlive restoreAudio() or clobber mixerCaptureCmd.
+                    mixerSerializer.scheduleSetup(
+                        delayMs = profile.routeChangeDelayMs,
+                        setupRequired = profile.mixerSetupCmd.isNotEmpty(),
+                        setupAction = {
                             enforceVolumes(am)
-                            batchMixerSetup()
-                        } catch (_: Exception) {
-                        } finally {
-                            latch.countDown()
+                            applyCriticalMixerSetup()
+                        },
+                        postVerify = {
+                            scheduleMixerVerifyReadback()
                         }
-                    }, "VolEnforce").start()
+                    )
 
                     // Samsung Exynos re-route dance REMOVED (v2.8.39):
                     // v2.8.38 tried earpiece→speaker re-route at t=3s to force HAL
@@ -841,17 +988,9 @@ object GsmCallManager {
 
     /** Restore audio state when call ends */
     private fun restoreAudio() {
-        mixerSetupLatch?.countDown()
-        mixerSetupLatch = null
-        // The mixer restore is a root shell round trip, and this runs on the
-        // main thread: onCallRemoved is an InCallService callback.  Setup
-        // already does its su work on a thread of its own; teardown did not,
-        // so the end of every call blocked the main thread until the shell
-        // answered -- up to the full RootShell timeout when it was slow, and
-        // for the whole timeout when root had been denied.  That stalls the
-        // UI and the service's own callbacks together, since both live in
-        // this one process.
-        Thread({ batchMixerRestore() }, "MixerRestore").start()
+        // Bump generation, cancel any pending delayed setup for the ended call,
+        // and serialize restore behind any in-flight su command on GsmMixer.
+        mixerSerializer.scheduleRestore { batchMixerRestore() }
         try {
             inCallService?.let { service ->
                 service.setAudioRoute(CallAudioState.ROUTE_EARPIECE)
@@ -892,35 +1031,49 @@ object GsmCallManager {
      * it with the discovered full path at runtime.
      */
     fun batchMixerSetup() {
+        if (applyCriticalMixerSetup()) {
+            scheduleMixerVerifyReadback()
+        }
+    }
+
+    /**
+     * Write critical ALSA controls first without blocking on diagnostic readback.
+     * Returns true when commands executed cleanly (or no commands are required).
+     */
+    private fun applyCriticalMixerSetup(): Boolean {
         if (profile.mixerSetupCmd.isEmpty()) {
             appLog("Mixer: no commands for ${profile.name}")
-            return
+            return true
         }
         val resolvedSetup = DeviceProfile.resolveCmd(profile.mixerSetupCmd)
         if (resolvedSetup.isEmpty()) {
             appLog("Mixer: tinymix NOT FOUND — cannot set controls for ${profile.name}")
-            return
+            return false
         }
-        try {
-            // Readback before/after so a setup that silently did nothing is
-            // visible in the call log.  Which controls matter is SoC-specific,
-            // so the profile supplies the command — the ABOX names this used
-            // to hardcode exist only on Samsung's DSP and answered "control
-            // not found" on every other device.
-            val verify = DeviceProfile.resolveCmd(profile.mixerVerifyCmd)
-            if (verify.isNotEmpty()) {
-                appLog("Mixer BEFORE: ${RootShell.execForOutput(verify, timeoutMs = 8000)}")
-            }
-
+        return try {
             val setupOutput = RootShell.execForOutput(resolvedSetup, timeoutMs = 8000)
             if (setupOutput.isNotBlank()) appLog("Mixer setup: $setupOutput")
-
-            if (verify.isNotEmpty()) {
-                appLog("Mixer AFTER: ${RootShell.execForOutput(verify, timeoutMs = 10000)}")
-            }
+            true
         } catch (e: Exception) {
             appLog("Mixer setup FAILED: ${e.message}")
+            false
         }
+    }
+
+    /**
+     * Read-only diagnostic mixer readback executed outside the critical audio-open
+     * wait path so slow `su` readbacks never stall AudioRecord/AudioTrack creation.
+     */
+    private fun scheduleMixerVerifyReadback() {
+        val verify = DeviceProfile.resolveCmd(profile.mixerVerifyCmd)
+        if (verify.isEmpty()) return
+        Thread({
+            try {
+                appLog("Mixer AFTER: ${RootShell.execForOutput(verify, timeoutMs = 10000)}")
+            } catch (e: Exception) {
+                Log.w(TAG, "Mixer AFTER verify warning: ${e.message}")
+            }
+        }, "MixerVerify").start()
     }
 
     /** Restore mixer state when call ends using the device profile. */

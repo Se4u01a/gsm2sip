@@ -27,6 +27,7 @@ MANAGED_FILES = [
     "app/src/main/java/com/callagent/gateway/service/DefaultDialerHelper.kt",
     "app/src/test/java/com/callagent/gateway/service/DefaultDialerHelperTest.kt",
     "app/src/main/java/com/callagent/gateway/gsm/GsmCallManager.kt",
+    "app/src/test/java/com/callagent/gateway/gsm/MixerCommandSerializerTest.kt",
     "app/src/main/java/com/callagent/gateway/sms/SmsReceiver.kt",
 ]
 

@@ -75,6 +75,24 @@ class RtpInactivityMonitorTest {
   }
 
   @Test
+  fun mohPacketsNotPolledDuringHoldRebaselineOnResumeSoPostResumeTimeoutIsNotExtended() {
+    val monitor = RtpInactivityMonitor(timeoutMs = 30_000L)
+    monitor.arm(nowMs = 0L)
+    assertFalse(monitor.evaluate(rxPackets = 50L, nowMs = 2_000L))
+
+    // Remote puts call on hold and streams MOH up to rxPackets = 250 without watchdog polling.
+    monitor.setHold(true, nowMs = 5_000L)
+
+    // Resume at t=20_000 passes currentRxPackets = 250 as baseline.
+    monitor.setHold(false, nowMs = 20_000L, currentRxPackets = 250L)
+    // First post-resume tick at t=25_000 still sees 250 -> must NOT advance lastActivityMs to 25_000!
+    assertFalse(monitor.evaluate(rxPackets = 250L, nowMs = 25_000L))
+    assertFalse(monitor.evaluate(rxPackets = 250L, nowMs = 49_999L))
+    // Must time out at exact resume + 30_000 = 50_000 (not 55_000).
+    assertTrue(monitor.evaluate(rxPackets = 250L, nowMs = 50_000L))
+  }
+
+  @Test
   fun streamCounterResetAfterReInviteTreatedAsFreshActivity() {
     val monitor = RtpInactivityMonitor(timeoutMs = 30_000L)
     monitor.arm(nowMs = 0L)

@@ -39,10 +39,24 @@ class CallMediaReadinessTracker {
 
   @Synchronized
   fun reset() {
+    resetSipLegLocked()
+    gsmActive = false
+  }
+
+  /**
+   * Reset only SIP dialog confirmation and media state while preserving [gsmActive].
+   * Used when retrying an outbound SIP INVITE (e.g. after 183 early media + 503) so the
+   * next SIP attempt never inherits a stale media slot/rate from the failed dialog.
+   */
+  @Synchronized
+  fun resetSipLeg() {
+    resetSipLegLocked()
+  }
+
+  private fun resetSipLegLocked() {
     callConfirmed = false
     mediaActive = false
     mediaOnHold = false
-    gsmActive = false
     confSlot = -1
     codecName = ""
     clockRateHz = 8000

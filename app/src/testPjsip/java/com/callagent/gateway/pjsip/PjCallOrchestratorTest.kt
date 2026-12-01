@@ -14,6 +14,7 @@ import com.callagent.gateway.sip.engine.SipCallProgressState
 import com.callagent.gateway.sip.engine.SipConfig
 import com.callagent.gateway.sip.engine.SipDtmfEvent
 import com.callagent.gateway.sip.engine.SipEngine
+import com.callagent.gateway.sip.engine.SipHeaderParser
 import com.callagent.gateway.sip.engine.SipIncomingInvite
 import com.callagent.gateway.sip.engine.SipStreamStats
 import com.callagent.gateway.sip.engine.Stage1AudioMode
@@ -833,6 +834,519 @@ class PjCallOrchestratorTest {
       assertEquals(listOf(handle), engine.hungUp)
     } finally {
       bridge.stop()
+    }
+  }
+
+  // ── R2 code-review regression suite (Findings #1, #2, #4, #8, #9, #10) ──
+
+  @Test
+  fun canceledSipBeforeGsmCallBindsHangsUpLateOrphanedOutgoingGsmCall() {
+    val context = RuntimeEnvironment.getApplication()
+    context.getSharedPreferences("gateway", Context.MODE_PRIVATE).edit()
+      .putBoolean("stage1_sip_only", false).commit()
+
+    val engine = TestEngine()
+    val hungUpGsmCalls = CopyOnWriteArrayList<Call>()
+    val hungUpLatch = CountDownLatch(1)
+    val bridge = PjCallOrchestrator(
+      context = context,
+      sipEngine = engine,
+      audioMode = Stage1AudioMode.TONE,
+      gsmDialer = { _, _, _ -> true },
+      gsmAnswerer = {},
+      gsmRejecter = {},
+      gsmHanger = { call ->
+        hungUpGsmCalls.add(call)
+        hungUpLatch.countDown()
+      },
+      gsmWatchdogIntervalMs = 0L,
+      rtpWatchdogIntervalMs = 0L
+    )
+
+    val sip1 = SipCallHandle(1, 101)
+    val lateGsm = fakeCallWithState(Call.STATE_CONNECTING)
+    bridge.start()
+    try {
+      bridge.onIncomingCall(SipIncomingInvite(sip1, "", "", "+79990001111", null))
+      // SIP CANCEL arrives BEFORE Telecom delivers onCallAdded(lateGsm).
+      bridge.onCallEnded(SipCallEndInfo(sip1, 487, "Request Terminated"))
+      // Late Telecom callback arrives for the canceled dial.
+      bridge.onGsmCallStateChanged(lateGsm, Call.STATE_CONNECTING)
+      assertTrue("Orphaned GSM call was not hung up", hungUpLatch.await(3, TimeUnit.SECONDS))
+      // Subsequent active/ended callbacks for that orphaned call must be safely absorbed.
+      bridge.onGsmCallActive(lateGsm)
+      bridge.onGsmCallEnded(lateGsm)
+    } finally {
+      bridge.stop()
+    }
+
+    assertEquals(listOf(lateGsm), hungUpGsmCalls)
+    assertEquals(BridgeState.IDLE, bridge.bridgeState)
+  }
+
+  @Test
+  fun canceledSipBeforeGsmCallBindsDoesNotLetLateCallHijackNextSipCall() {
+    val context = RuntimeEnvironment.getApplication()
+    context.getSharedPreferences("gateway", Context.MODE_PRIVATE).edit()
+      .putBoolean("stage1_sip_only", false).commit()
+
+    val engine = TestEngine()
+    val hungUpGsmCalls = CopyOnWriteArrayList<Call>()
+    val hungUpOrphanLatch = CountDownLatch(1)
+    val bridgedLatch = CountDownLatch(1)
+    val bridge = PjCallOrchestrator(
+      context = context,
+      sipEngine = engine,
+      audioMode = Stage1AudioMode.TONE,
+      gsmDialer = { _, _, _ -> true },
+      gsmAnswerer = {},
+      gsmRejecter = {},
+      gsmHanger = { call ->
+        hungUpGsmCalls.add(call)
+        hungUpOrphanLatch.countDown()
+      },
+      gsmWatchdogIntervalMs = 0L,
+      rtpWatchdogIntervalMs = 0L
+    )
+    bridge.listener = object : BridgeListener {
+      override fun onStateChanged(state: BridgeState, info: String) {
+        if (state == BridgeState.BRIDGED) bridgedLatch.countDown()
+      }
+
+      override fun onError(error: String) = throw AssertionError(error)
+      override fun onRtpStats(stats: String) = Unit
+    }
+
+    val sip1 = SipCallHandle(1, 201)
+    val sip2 = SipCallHandle(2, 202)
+    val gsm1Orphan = fakeCallWithState(Call.STATE_CONNECTING)
+    val gsm2Real = fakeCallWithState(Call.STATE_CONNECTING)
+
+    bridge.start()
+    try {
+      // SIP #1 dials GSM #1, then cancels before GSM #1 arrives.
+      bridge.onIncomingCall(SipIncomingInvite(sip1, "", "", "+79990001111", null))
+      bridge.onCallEnded(SipCallEndInfo(sip1, 487, "Request Terminated"))
+
+      // SIP #2 arrives immediately and starts dialing GSM #2.
+      bridge.onIncomingCall(SipIncomingInvite(sip2, "", "", "+79990002222", null))
+
+      // Late GSM #1 callback arrives first -> must be hung up as orphan, NOT bound to SIP #2!
+      bridge.onGsmCallStateChanged(gsm1Orphan, Call.STATE_CONNECTING)
+      assertTrue("Orphan GSM #1 was not hung up", hungUpOrphanLatch.await(3, TimeUnit.SECONDS))
+      bridge.onGsmCallEnded(gsm1Orphan)
+
+      // SIP #2 must still be in GSM_DIALING (not torn down by gsm1Orphan's disconnect!).
+      assertEquals(BridgeState.GSM_DIALING, bridge.bridgeState)
+      assertTrue(engine.rejected.isEmpty())
+
+      // Now GSM #2 arrives and answers -> SIP #2 answers and bridges cleanly!
+      bridge.onGsmCallStateChanged(gsm2Real, Call.STATE_DIALING)
+      setFakeCallState(gsm2Real, Call.STATE_ACTIVE)
+      bridge.onGsmCallActive(gsm2Real)
+      bridge.onCallMediaActive(sip2, 2, "PCMA", 8000)
+      bridge.onCallProgress(sip2, SipCallProgressState.CONFIRMED, 200, "OK")
+      assertTrue("SIP #2 did not bridge with GSM #2", bridgedLatch.await(3, TimeUnit.SECONDS))
+      assertEquals(listOf(sip2), engine.answered)
+      assertTrue(hungUpGsmCalls.any { it === gsm1Orphan })
+    } finally {
+      bridge.stop()
+    }
+  }
+
+  @Test
+  fun nextCallWaitsForAsyncAudioStopEvenWhenSettleDelayIsZero() {
+    val context = RuntimeEnvironment.getApplication()
+    context.getSharedPreferences("gateway", Context.MODE_PRIVATE).edit()
+      .putBoolean("stage1_sip_only", false).commit()
+
+    val engine = TestEngine()
+    val enteredStart = CountDownLatch(1)
+    val releaseStart = CountDownLatch(1)
+    val releaseAudioStop = CountDownLatch(1)
+    val dialed = CopyOnWriteArrayList<String>()
+    val secondDialedLatch = CountDownLatch(1)
+
+    val bridge = PjCallOrchestrator(
+      context = context,
+      sipEngine = engine,
+      audioMode = Stage1AudioMode.GSM_BRIDGE,
+      audioSessionFactory = { rate, gen, statProvider ->
+        AsyncStopFakeAudioSession(
+          portRateHz = rate,
+          generation = gen,
+          streamStatProvider = statProvider,
+          onStartHook = {
+            enteredStart.countDown()
+            releaseStart.await(3, TimeUnit.SECONDS)
+          },
+          stopGate = releaseAudioStop
+        )
+      },
+      ensureAppOps = {},
+      audioStopSettleDelayMsProvider = { 0L },
+      gsmDialer = { dst, _, _ ->
+        dialed.add(dst)
+        if (dialed.size == 2) secondDialedLatch.countDown()
+        true
+      },
+      gsmAnswerer = {},
+      gsmRejecter = {},
+      gsmHanger = {},
+      audioReadyWaitTimeoutMs = 5_000L,
+      gsmWatchdogIntervalMs = 0L,
+      rtpWatchdogIntervalMs = 0L
+    )
+
+    val sip1 = SipCallHandle(1, 301)
+    val sip2 = SipCallHandle(2, 302)
+    val gsm1 = fakeCallWithState(Call.STATE_ACTIVE)
+
+    bridge.start()
+    try {
+      bridge.onIncomingCall(SipIncomingInvite(sip1, "", "", "+79990003001", null))
+      bridge.onGsmCallActive(gsm1)
+      bridge.onCallMediaActive(sip1, 2, "PCMA", 8000)
+      bridge.onCallProgress(sip1, SipCallProgressState.CONFIRMED, 200, "OK")
+      assertTrue(enteredStart.await(3, TimeUnit.SECONDS))
+
+      // Hang up while start() is still running and async audio stop is held behind stopGate.
+      bridge.onCallEnded(SipCallEndInfo(sip1, 200, "BYE"))
+      releaseStart.countDown()
+
+      // Immediately start a second SIP call -> must wait until onAudioStopped() fires!
+      bridge.onIncomingCall(SipIncomingInvite(sip2, "", "", "+79990003002", null))
+      Thread.sleep(80L)
+      assertEquals("Second call must not dial before audio teardown completes", listOf("+79990003001"), dialed)
+      assertTrue(engine.ringing.contains(sip2))
+
+      // Release async audio teardown -> onAudioStopped fires -> second call dials immediately!
+      releaseAudioStop.countDown()
+      assertTrue("Second call did not dial after onAudioStopped", secondDialedLatch.await(3, TimeUnit.SECONDS))
+      assertEquals(listOf("+79990003001", "+79990003002"), dialed)
+    } finally {
+      releaseStart.countDown()
+      releaseAudioStop.countDown()
+      bridge.stop()
+    }
+  }
+
+  @Test
+  fun retryAfter183EarlyMediaAnd503DoesNotInheritPreviousMediaOrAnswerTimer() {
+    val context = RuntimeEnvironment.getApplication()
+    context.getSharedPreferences("gateway", Context.MODE_PRIVATE).edit()
+      .putBoolean("stage1_sip_only", false)
+      .putString("own_number", "+79160001122")
+      .commit()
+
+    val engine = TestEngine()
+    val makeCallCount = AtomicInteger(0)
+    val attempt2Placed = CountDownLatch(1)
+    val sessionCreated = CountDownLatch(1)
+    val sessions = CopyOnWriteArrayList<FakeAudioSession>()
+
+    engine.onMakeCall = { _, _ ->
+      val n = makeCallCount.incrementAndGet()
+      if (n == 2) attempt2Placed.countDown()
+      SipCallHandle(40 + n, n.toLong())
+    }
+
+    val bridge = PjCallOrchestrator(
+      context = context,
+      sipEngine = engine,
+      audioMode = Stage1AudioMode.GSM_BRIDGE,
+      audioSessionFactory = { rate, gen, statProvider ->
+        FakeAudioSession(rate, gen, statProvider).also {
+          sessions.add(it)
+          sessionCreated.countDown()
+        }
+      },
+      ensureAppOps = {},
+      audioStopSettleDelayMsProvider = { 0L },
+      gsmDialer = { _, _, _ -> true },
+      gsmAnswerer = {},
+      gsmRejecter = {},
+      gsmHanger = {},
+      sipProvisionalTimeoutMs = 5_000L,
+      sipAnswerTimeoutMs = 140L,
+      sipRetryDelayMs = 20L,
+      gsmWatchdogIntervalMs = 0L,
+      rtpWatchdogIntervalMs = 0L
+    )
+
+    val gsm = fakeCallWithState(Call.STATE_RINGING)
+    bridge.start()
+    try {
+      bridge.onIncomingGsmCall(gsm, "+79994445566")
+      val h1 = SipCallHandle(41, 1L)
+      // Attempt 1 receives 183 + early media (8000 Hz, slot 2), arming its 140 ms answer timer,
+      // then fails with 503 Service Unavailable -> schedules retry attempt 2.
+      bridge.onCallProgress(h1, SipCallProgressState.EARLY, 183, "Session Progress")
+      bridge.onCallMediaActive(h1, 2, "PCMA", 8000, onHold = false)
+      bridge.onCallEnded(SipCallEndInfo(h1, 503, "Service Unavailable"))
+
+      assertTrue("Retry attempt 2 was not placed", attempt2Placed.await(3, TimeUnit.SECONDS))
+      val h2 = SipCallHandle(42, 2L)
+
+      // Attempt 2 receives 180 Ringing; wait past attempt 1's 140 ms answer timer!
+      // Attempt 1's stale timer MUST NOT tear down attempt 2.
+      Thread.sleep(60L)
+      bridge.onCallProgress(h2, SipCallProgressState.EARLY, 180, "Ringing")
+      Thread.sleep(100L)
+      assertEquals("Attempt 1 answer timer tore down attempt 2", BridgeState.SIP_RINGING, bridge.bridgeState)
+
+      // Attempt 2 sends 200 OK BEFORE its own onCallMediaActive arrives.
+      // Because resetSipLeg() cleared attempt 1's early media, audio MUST NOT start yet!
+      bridge.onCallProgress(h2, SipCallProgressState.CONFIRMED, 200, "OK")
+      setFakeCallState(gsm, Call.STATE_ACTIVE)
+      bridge.onGsmCallActive(gsm)
+      Thread.sleep(60L)
+      assertEquals("Must NOT start GsmAudioSession using stale attempt-1 8000 Hz media", 0, sessions.size)
+
+      // Now attempt 2's real media arrives at 16000 Hz -> audio starts with attempt 2's 16000 Hz!
+      bridge.onCallMediaActive(h2, 5, "G722", 16000, onHold = false)
+      assertTrue(
+        "GsmAudioSession did not start after attempt 2 media arrived",
+        sessionCreated.await(3, TimeUnit.SECONDS)
+      )
+      assertEquals(1, sessions.size)
+      assertEquals(16000, sessions[0].portRateHz)
+      assertEquals(2, sessions[0].generation)
+    } finally {
+      bridge.stop()
+    }
+  }
+
+  @Test
+  fun earlyGsmDisconnectingWithoutCauseWaitsForDisconnectedCauseAndFallsBackTo480OnGraceTimeout() {
+    val context = RuntimeEnvironment.getApplication()
+    context.getSharedPreferences("gateway", Context.MODE_PRIVATE).edit()
+      .putBoolean("stage1_sip_only", false).commit()
+
+    val engine = TestEngine()
+    val currentCause = AtomicReference<DisconnectCause?>(null)
+    val firstCallIdleLatch = CountDownLatch(1)
+    val fallbackRejectedLatch = CountDownLatch(1)
+
+    val bridge = PjCallOrchestrator(
+      context = context,
+      sipEngine = engine,
+      audioMode = Stage1AudioMode.TONE,
+      gsmDialer = { _, _, _ -> true },
+      gsmAnswerer = {},
+      gsmRejecter = {},
+      gsmHanger = {},
+      disconnectCauseProvider = { currentCause.get() },
+      gsmDisconnectCauseGraceMs = 90L,
+      gsmWatchdogIntervalMs = 0L,
+      rtpWatchdogIntervalMs = 0L
+    )
+    bridge.listener = object : BridgeListener {
+      override fun onStateChanged(state: BridgeState, info: String) {
+        if (state == BridgeState.IDLE) {
+          if (info.contains("cause grace timeout")) {
+            fallbackRejectedLatch.countDown()
+          } else {
+            firstCallIdleLatch.countDown()
+          }
+        }
+      }
+
+      override fun onError(error: String) = throw AssertionError(error)
+      override fun onRtpStats(stats: String) = Unit
+    }
+
+    val hWaitBusy = SipCallHandle(1, 501)
+    val gsm1 = fakeCallWithState(Call.STATE_DIALING)
+    val hGraceFallback = SipCallHandle(2, 502)
+    val gsm2 = fakeCallWithState(Call.STATE_DIALING)
+
+    bridge.start()
+    try {
+      // Case 1: STATE_DISCONNECTING arrives with cause == null -> waits briefly, then
+      // STATE_DISCONNECTED brings BUSY -> replies 486 instead of premature 480!
+      bridge.onIncomingCall(SipIncomingInvite(hWaitBusy, "", "", "+79990005001", null))
+      bridge.onGsmCallStateChanged(gsm1, Call.STATE_DIALING)
+      bridge.onGsmCallStateChanged(gsm1, Call.STATE_DISCONNECTING)
+      Thread.sleep(30L)
+      assertTrue("Must not send premature 480 while waiting for DisconnectCause", engine.rejected.isEmpty())
+
+      currentCause.set(DisconnectCause(DisconnectCause.BUSY, null, null, "USER_BUSY"))
+      bridge.onGsmCallStateChanged(gsm1, Call.STATE_DISCONNECTED)
+      assertTrue("First call did not reach IDLE after STATE_DISCONNECTED", firstCallIdleLatch.await(3, TimeUnit.SECONDS))
+      assertEquals(listOf(hWaitBusy to 486), engine.rejected)
+
+      // Case 2: STATE_DISCONNECTING arrives with cause == null and STATE_DISCONNECTED never comes ->
+      // grace timer expires and falls back to 480 Temporarily Unavailable.
+      currentCause.set(null)
+      bridge.onIncomingCall(SipIncomingInvite(hGraceFallback, "", "", "+79990005002", null))
+      bridge.onGsmCallStateChanged(gsm2, Call.STATE_DIALING)
+      bridge.onGsmCallStateChanged(gsm2, Call.STATE_DISCONNECTING)
+      assertTrue("Grace fallback to 480 did not fire", fallbackRejectedLatch.await(3, TimeUnit.SECONDS))
+      assertEquals(listOf(hWaitBusy to 486, hGraceFallback to 480), engine.rejected)
+    } finally {
+      bridge.stop()
+    }
+  }
+
+  @Test
+  fun rawInviteWithXGsmForwardMmiCodeParsedAndRejectedWith403Forbidden() {
+    val context = RuntimeEnvironment.getApplication()
+    context.getSharedPreferences("gateway", Context.MODE_PRIVATE).edit()
+      .putBoolean("stage1_sip_only", false).commit()
+
+    val engine = TestEngine()
+    val bridge = PjCallOrchestrator(
+      context = context,
+      sipEngine = engine,
+      audioMode = Stage1AudioMode.TONE,
+      gsmDialer = { _, _, _ -> throw AssertionError("MMI code must never be dialed") },
+      gsmWatchdogIntervalMs = 0L,
+      rtpWatchdogIntervalMs = 0L
+    )
+
+    val rawMmiInvite = """
+      INVITE sip:gateway@172.16.10.113:5160 SIP/2.0
+      From: <sip:7378@172.16.10.113>;tag=abc
+      To: <sip:gateway@172.16.10.113>
+      X-GSM-Forward: *100#
+
+    """.trimIndent()
+    val parsed = SipHeaderParser.parseIncomingInvite(rawMmiInvite, ownSipUsername = "gateway")
+    val handle = SipCallHandle(1, 601)
+
+    bridge.start()
+    try {
+      bridge.onIncomingCall(
+        SipIncomingInvite(
+          handle = handle,
+          rawSipMessage = rawMmiInvite,
+          sourceAddress = "172.16.10.113:5160",
+          destinationNumber = parsed.destinationNumber,
+          outboundCallerId = parsed.outboundCallerId,
+          isMmiCode = parsed.isMmiCode
+        )
+      )
+    } finally {
+      bridge.stop()
+    }
+
+    assertEquals(listOf(handle to 403), engine.rejected)
+  }
+
+  @Test
+  fun mohPacketsDuringRemoteHoldDoNotExtendPostResumeRtpInactivityTimeout() {
+    val context = RuntimeEnvironment.getApplication()
+    context.getSharedPreferences("gateway", Context.MODE_PRIVATE).edit()
+      .putBoolean("stage1_sip_only", false).commit()
+
+    val clock = AtomicLong(1_000L)
+    val rxPkts = AtomicLong(50L)
+    val tornDownLatch = CountDownLatch(1)
+    val engine = TestEngine()
+    engine.onStreamStats = {
+      SipStreamStats(
+        rxPackets = rxPkts.get(),
+        txPackets = 50L,
+        rxLoss = 0L,
+        jitterMeanMs = 1,
+        jbSizeFrames = 2,
+        jbAvgDelayMs = 40
+      )
+    }
+
+    val bridge = PjCallOrchestrator(
+      context = context,
+      sipEngine = engine,
+      audioMode = Stage1AudioMode.TONE,
+      gsmDialer = { _, _, _ -> true },
+      gsmAnswerer = {},
+      gsmRejecter = {},
+      gsmHanger = {},
+      nowMsProvider = { clock.get() },
+      gsmWatchdogIntervalMs = 0L,
+      rtpInactivityTimeoutMs = 30_000L,
+      rtpWatchdogIntervalMs = 20L
+    )
+    bridge.listener = object : BridgeListener {
+      override fun onStateChanged(state: BridgeState, info: String) {
+        if (state == BridgeState.IDLE && info.contains("RTP inactivity timeout")) {
+          tornDownLatch.countDown()
+        }
+      }
+
+      override fun onError(error: String) = throw AssertionError(error)
+      override fun onRtpStats(stats: String) = Unit
+    }
+
+    val handle = SipCallHandle(1, 701)
+    val gsm = fakeCallWithState(Call.STATE_ACTIVE)
+    bridge.start()
+    try {
+      bridge.onIncomingCall(SipIncomingInvite(handle, "", "", "+79991234567", null))
+      bridge.onGsmCallActive(gsm)
+      bridge.onCallMediaActive(handle, 2, "PCMA", 8000, onHold = false)
+      bridge.onCallProgress(handle, SipCallProgressState.CONFIRMED, 200, "OK")
+      Thread.sleep(60L)
+      assertEquals(BridgeState.BRIDGED, bridge.bridgeState)
+
+      // Remote puts call on hold and streams MOH (rxPackets climbs 50 -> 200).
+      bridge.onCallMediaActive(handle, 2, "PCMA", 8000, onHold = true)
+      Thread.sleep(40L)
+      rxPkts.set(200L)
+      clock.addAndGet(20_000L) // t = 21_000
+      Thread.sleep(60L)
+
+      // Remote resumes at t = 21_000; afterwards zero new RTP packets arrive (frozen at 200).
+      bridge.onCallMediaActive(handle, 2, "PCMA", 8000, onHold = false)
+      Thread.sleep(40L)
+
+      // First post-resume tick at t = 31_000 (+10 s after resume) must NOT mistake MOH 200 > 50 for fresh RTP.
+      clock.addAndGet(10_000L) // t = 31_000
+      Thread.sleep(60L)
+      assertEquals(BridgeState.BRIDGED, bridge.bridgeState)
+
+      // Advance to t = 51_500 (+30.5 s after resume, only +20.5 s after t=31_000) -> MUST tear down now!
+      clock.addAndGet(20_500L) // t = 51_500
+      assertTrue(
+        "MOH packets extended post-resume RTP timeout window",
+        tornDownLatch.await(3, TimeUnit.SECONDS)
+      )
+      assertEquals(listOf(handle), engine.hungUp)
+    } finally {
+      bridge.stop()
+    }
+  }
+
+  private class AsyncStopFakeAudioSession(
+    val portRateHz: Int,
+    val generation: Int,
+    val streamStatProvider: () -> String?,
+    private val onStartHook: () -> Unit = {},
+    private val stopGate: CountDownLatch
+  ) : GsmAudioSession {
+    @Volatile
+    override var listener: GsmAudioEngine.Listener? = null
+
+    @Volatile
+    override var agentMuted: Boolean = false
+
+    private val stopped = AtomicBoolean(false)
+
+    override fun start(): Boolean {
+      onStartHook()
+      if (stopped.get()) return false
+      listener?.onAudioStarted()
+      return true
+    }
+
+    override fun stop() {
+      if (stopped.compareAndSet(false, true)) {
+        Thread({
+          stopGate.await(5, TimeUnit.SECONDS)
+          listener?.onAudioStopped()
+        }, "Test-AsyncAudioStop").start()
+      }
     }
   }
 

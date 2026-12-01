@@ -147,9 +147,17 @@ Java_org_pjsip_gsm2sip_Gsm2SipJni_nativeConnectAudioPortToCall(
         return static_cast<jint>(PJ_EINVAL);
     }
     const int portId = port->getPortId();
-    pj_status_t st1 = pjsua_conf_connect(portId, callConfSlot);
-    pj_status_t st2 = pjsua_conf_connect(callConfSlot, portId);
-    return static_cast<jint>(st1 != PJ_SUCCESS ? st1 : st2);
+    const pj_status_t st1 = pjsua_conf_connect(portId, callConfSlot);
+    if (st1 != PJ_SUCCESS) {
+        return static_cast<jint>(st1);
+    }
+    const pj_status_t st2 = pjsua_conf_connect(callConfSlot, portId);
+    if (st2 != PJ_SUCCESS) {
+        // Roll back the first direction so no half-duplex conference connection leaks.
+        pjsua_conf_disconnect(portId, callConfSlot);
+        return static_cast<jint>(st2);
+    }
+    return static_cast<jint>(PJ_SUCCESS);
 }
 
 JNIEXPORT jint JNICALL

@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -31,6 +32,7 @@ import com.callagent.gateway.R
 import com.callagent.gateway.RootShell
 import com.callagent.gateway.sip.engine.BridgeListener
 import com.callagent.gateway.sip.engine.BridgeState
+import com.callagent.gateway.sip.engine.NetworkRecoveryTracker
 import com.callagent.gateway.gsm.GsmCallManager
 import com.callagent.gateway.sip.engine.SipGatewayRuntime
 import java.net.Inet4Address
@@ -61,8 +63,7 @@ class GatewayService : Service() {
     private var cfgPort = 5060
     private var cfgUser = ""
     private var cfgPass = ""
-    private var currentLocalIp = ""
-    @Volatile private var networkWasLost = false
+    private val networkRecovery = NetworkRecoveryTracker()
 
     // ── Call tracking ───────────────────────────────────
     private var onlineSince = 0L
@@ -175,26 +176,39 @@ class GatewayService : Service() {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 Log.i(TAG, "Network available")
-                logTransportIfChanged()
+                val busy = sipRuntime?.isCallActive == true
+                if (!busy) {
+                    logTransportIfChanged()
+                } else if (networkRecovery.isNetworkLost) {
+                    broadcastLog("NET: available during call — deferring recovery until IDLE")
+                }
                 checkNetworkChanged(networkAvailable = true)
             }
             override fun onLost(network: Network) {
                 Log.i(TAG, "Network lost")
+                val activeOnline = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+                    ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                val observedIp = getLocalIp()
                 // During an active GSM call, cellular data goes SUSPENDED which
-                // fires onLost.  This is normal Android behavior — do NOT tear
-                // down the bridge.  WiFi still carries SIP/RTP traffic.
+                // fires onLost.  Do NOT tear down the bridge, but DO record a
+                // genuine SIP transport outage or IP loss so recovery runs as
+                // soon as the call returns to IDLE.
                 val busy = sipRuntime?.isCallActive == true
+                val sipNetworkAffected = networkRecovery.onNetworkLost(
+                    activeOnline = activeOnline,
+                    observedIp = observedIp,
+                    callActive = busy
+                )
                 if (busy) {
-                    Log.i(TAG, "Skipping reconnect — call in progress (${sipRuntime?.bridgeStateName})")
-                    broadcastLog("NET: lost (ignored — call active)")
+                    Log.i(TAG, "Skipping reconnect — call in progress (${sipRuntime?.bridgeStateName}, affected=$sipNetworkAffected)")
+                    if (sipNetworkAffected) {
+                        broadcastLog("NET: lost during call (online=$activeOnline, ip=$observedIp) — deferring recovery until IDLE")
+                    } else {
+                        broadcastLog("NET: lost (ignored — call active)")
+                    }
                     return
                 }
                 logTransportIfChanged()
-                val activeOnline = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
-                    ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
-                if (!activeOnline || getLocalIp() == "0.0.0.0") {
-                    networkWasLost = true
-                }
                 // Don't reconnect on the strength of onLost alone.  This
                 // fires whenever any network goes away — cellular settling
                 // after boot, mobile data dropping while WiFi carries the
@@ -206,7 +220,15 @@ class GatewayService : Service() {
                 scheduleScreenOffRescue()
             }
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                logTransportIfChanged()
+                if (sipRuntime?.isCallActive != true) {
+                    logTransportIfChanged()
+                }
+                checkNetworkChanged()
+            }
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                if (sipRuntime?.isCallActive != true) {
+                    logTransportIfChanged()
+                }
                 checkNetworkChanged()
             }
         }
@@ -266,53 +288,55 @@ class GatewayService : Service() {
 
     private fun checkNetworkChanged(networkAvailable: Boolean = false) {
         if (stopped || fatalConfigError || initializing.get()) return
-        // Skip if no prior IP (first start handles its own init)
-        if (currentLocalIp.isEmpty()) return
         if (cfgServer.isEmpty()) return
-        // During an active call, skip network checks — cellular SUSPENDED
-        // is normal and WiFi handles SIP/RTP traffic.
         val rt = sipRuntime
-        if (rt?.isCallActive == true) return
-        val newIp = getLocalIp()
-        if (newIp == "0.0.0.0") return
-        val ipChanged = newIp != currentLocalIp
-        val recoveredFromOutage = networkAvailable && networkWasLost
-        if (recoveredFromOutage) {
-            networkWasLost = false
-        }
-        val notRegistered = rt?.isRegistered != true
-        if (ipChanged || recoveredFromOutage) {
-            val prevIp = currentLocalIp
-            currentLocalIp = newIp
-            val cause = if (ipChanged) "IP changed $prevIp → $newIp" else "network recovered on $newIp"
-            if (rt != null) {
-                broadcastLog("NET: $cause, notifying SIP runtime")
-                rt.handleNetworkIpChanged(newIp)
-            } else {
-                broadcastLog("NET: $cause, reconnecting")
-                reconnect()
-            }
-        } else if (notRegistered) {
-            when {
-                rt != null && rt.managesOwnRegistrationBackoff -> {
-                    // PJSIP drives its own RegistrationBackoffPolicy (15s..5min); never tear
-                    // down and recreate the endpoint on ConnectivityManager capability churn.
-                    if (networkAvailable) {
-                        broadcastLog("NET: network available while unregistered, retrying registration")
-                        rt.retryRegistrationNow()
-                    }
+        val action = networkRecovery.evaluate(
+            observedIp = getLocalIp(),
+            networkAvailable = networkAvailable,
+            callActive = rt?.isCallActive == true,
+            hasRuntime = rt != null,
+            isRegistered = rt?.isRegistered == true,
+            managesOwnBackoff = rt?.managesOwnRegistrationBackoff == true
+        )
+        when (action) {
+            is NetworkRecoveryTracker.Action.None -> return
+            is NetworkRecoveryTracker.Action.NotifyIpOrOutageRecovery -> {
+                val cause = if (action.ipChanged) {
+                    "IP changed ${action.previousIp} → ${action.newIp}"
+                } else {
+                    "network recovered on ${action.newIp}"
                 }
-                rt == null -> {
-                    if (networkAvailable) {
-                        broadcastLog("NET: network available with no SIP runtime, reconnecting")
-                        reconnect()
-                    }
-                }
-                else -> {
-                    broadcastLog("NET: registration lost, reconnecting")
+                if (rt != null) {
+                    broadcastLog("NET: $cause, notifying SIP runtime")
+                    rt.handleNetworkIpChanged(action.newIp)
+                } else {
+                    broadcastLog("NET: $cause, reconnecting")
                     reconnect()
                 }
             }
+            is NetworkRecoveryTracker.Action.RetryRegistration -> {
+                broadcastLog("NET: network available while unregistered, retrying registration")
+                rt?.retryRegistrationNow()
+            }
+            is NetworkRecoveryTracker.Action.Reconnect -> {
+                if (rt == null) {
+                    broadcastLog("NET: network available with no SIP runtime, reconnecting")
+                } else {
+                    broadcastLog("NET: registration lost, reconnecting")
+                }
+                reconnect()
+            }
+        }
+    }
+
+    private fun flushDeferredNetworkRecovery() {
+        if (stopped || fatalConfigError || initializing.get()) return
+        if (sipRuntime?.isCallActive == true) return
+        if (!networkRecovery.hasDeferredRecovery) return
+        logTransportIfChanged()
+        checkNetworkChanged(networkAvailable = true)
+        if (networkRecovery.isNetworkLost) {
+            scheduleScreenOffRescue()
         }
     }
 
@@ -1215,8 +1239,7 @@ class GatewayService : Service() {
         val activeNetwork = (getSystemService(Context.CONNECTIVITY_SERVICE)
             as ConnectivityManager).activeNetwork
         val localIp = getLocalIp()
-        currentLocalIp = localIp
-        networkWasLost = false
+        networkRecovery.reset(localIp)
         broadcastLog("Local IP: $localIp")
 
         if (stopped) return
@@ -1315,6 +1338,9 @@ class GatewayService : Service() {
                 }
                 updateNotification(notifState, statusText)
                 broadcastStatus(state.name, info)
+                if (state == BridgeState.IDLE && networkRecovery.hasDeferredRecovery) {
+                    rescueHandler.post { flushDeferredNetworkRecovery() }
+                }
             }
 
             override fun onError(error: String) {

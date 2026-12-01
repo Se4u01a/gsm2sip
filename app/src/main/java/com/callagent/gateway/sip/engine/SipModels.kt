@@ -45,7 +45,8 @@ data class SipIncomingInvite(
   val rawSipMessage: String,
   val sourceAddress: String,
   val destinationNumber: String?,
-  val outboundCallerId: String?
+  val outboundCallerId: String?,
+  val isMmiCode: Boolean = false
 )
 
 data class SipDtmfEvent(

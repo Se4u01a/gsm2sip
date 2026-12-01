@@ -7,6 +7,8 @@ package com.callagent.gateway.sip.engine
  *  - Incoming SIP -> GSM destination resolution:
  *      1) X-GSM-Forward header (trimmed, digits / leading '+')
  *      2) Request-URI user part (unless blank or equal to our own SIP username -> self-loop)
+ *      If the selected destination contains '*' or '#' (MMI/USSD code), flag `isMmiCode = true`
+ *      and `destinationNumber = null` so the orchestrator replies `403 Forbidden` instead of `484`.
  *      If neither yields a valid dialable destination -> return null (caller replies 484 Address Incomplete).
  *  - Incoming SIP -> GSM outbound Caller ID (for dual-SIM selection):
  *      1) P-Asserted-Identity (RFC 3325, trusted only because source IP was validated by C++ filter)
@@ -21,7 +23,8 @@ object SipHeaderParser {
 
   data class ParsedInvite(
     val destinationNumber: String?,
-    val outboundCallerId: String?
+    val outboundCallerId: String?,
+    val isMmiCode: Boolean = false
   )
 
   private val ANONYMOUS_TOKENS = setOf("anonymous", "unknown", "restricted", "private", "unavailable")
@@ -30,12 +33,27 @@ object SipHeaderParser {
     val headers = parseHeaders(rawSipMessage)
     val requestUriUser = parseRequestUriUser(rawSipMessage)
 
-    val xGsmForward = headers["x-gsm-forward"]?.firstOrNull()?.let { normalizeDialable(it) }
-    val ruriCandidate = requestUriUser
-      ?.takeUnless { it.equals(ownSipUsername, ignoreCase = true) }
-      ?.let { normalizeDialable(it) }
+    val rawXForward = headers["x-gsm-forward"]?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+    val rawRuri = requestUriUser?.takeUnless { it.equals(ownSipUsername, ignoreCase = true) }
 
-    val destination = xGsmForward ?: ruriCandidate
+    val destination: String?
+    val isMmi: Boolean
+    if (rawXForward != null && isMmiCandidate(rawXForward)) {
+      destination = null
+      isMmi = true
+    } else {
+      val xGsmForward = rawXForward?.let { normalizeDialable(it) }
+      if (xGsmForward != null) {
+        destination = xGsmForward
+        isMmi = false
+      } else if (rawRuri != null && isMmiCandidate(rawRuri)) {
+        destination = null
+        isMmi = true
+      } else {
+        destination = rawRuri?.let { normalizeDialable(it) }
+        isMmi = false
+      }
+    }
 
     // RFC 3325 P-Asserted-Identity takes precedence over From; Remote-Party-ID is ignored.
     val paiUser = headers["p-asserted-identity"]?.firstOrNull()?.let { extractSipUser(it) }
@@ -46,8 +64,19 @@ object SipHeaderParser {
 
     return ParsedInvite(
       destinationNumber = destination,
-      outboundCallerId = outboundCid
+      outboundCallerId = outboundCid,
+      isMmiCode = isMmi
     )
+  }
+
+  /**
+   * Returns true if [raw] (or the SIP user extracted from it) contains MMI/USSD markers ('*' or '#').
+   */
+  fun isMmiCandidate(raw: String): Boolean {
+    val s = raw.trim()
+    if (s.isEmpty() || s.lowercase() in ANONYMOUS_TOKENS) return false
+    val candidate = extractSipUser(s) ?: s
+    return candidate.contains('*') || candidate.contains('#')
   }
 
   /**

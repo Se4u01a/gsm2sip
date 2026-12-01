@@ -230,3 +230,30 @@
   - `testPjsipDebugUnitTest`: **92/92** (`PlaybackPacerTest=8`, `AudioHalDrainParserTest=6`, `PjCallOrchestratorTest=14`);
   - `testLegacyDebugUnitTest`: **57/57**;
   - собран `app/build/outputs/apk/pjsip/debug/app-pjsip-debug.apk` (`13.3 MB`).
+
+
+## 2026-12-01 — R2: Устранение всех 10 замечаний ревью кода (P1/P2/P3)
+
+### Контекст
+После внешнего ревью ветки `pjsip-migration` (`ffd6ce5`) были проверены все 10 замечаний (3 × P1, 5 × P2, 2 × P3) по исходному коду проекта и заголовочным файлам PJSIP 2.18 (`pjsua.h`, `pjsua2/endpoint.hpp`, `pjmedia/conference.c`, `pj/errno.h`). Все 10 замечаний подтверждены как реальные риски гонок, утечек или неточных ответов.
+
+### Принятые решения и изменения
+- **P1 #1 (осиротевший исходящий GSM-вызов после SIP CANCEL):** в `PjCallOrchestrator.kt` добавлен учёт `activePendingDial`, FIFO-буфер отменённых наборов `canceledPendingDials` и `orphanedGsmCalls` (`IdentityHashMap`). Поздний `Call` от отменённого набора немедленно сбрасывается через `gsmHanger(call)` и не может привязаться к следующему SIP-диалогу.
+- **P1 #2 (преждевременный `onAudioStopped()` при повторном `stop()`):** в `GsmAudioEngine.kt` введён конечный автомат `LifecycleState` (`NEW/STARTING/RUNNING/STOPPING/STOPPED`) под `lifecycleLock` — один владелец остановки, коллбэк `onAudioStopped()` вызывается ровно один раз и строго после завершения очистки `GSM-Stop` и HAL.
+- **P1 #3 (утечка исходящего SIP-диалога после таймаута `makeCall()`):** введён атомарный `CancelableCallAttempt` (`PjSipEngineSupport.kt`) и флаг `GatewayCall.abandoned` (`PjSipEngine.kt`) — при таймауте задача отменяется до `INVITE` либо немедленно сбрасывает созданный диалог с очисткой `activeCalls`.
+- **P2 #4 (наследование медиасостояния и таймера на повторе после `183` + `503`):** добавлен `CallMediaReadinessTracker.resetSipLeg()`, вызываемый при повторе и в `placeInboundSipLeg()`; `scheduleSipAnswerTimeout(gen, handle)` привязан к `activeSipCall == handle` и защищён `!mediaReadiness.snapshot().callConfirmed`.
+- **P2 #5 (гонка микшера SM6150 и 8 с readback `Mixer BEFORE`):** в `GsmCallManager.kt` добавлен однопоточный `MixerCommandSerializer` (`GsmMixer`) с поколением вызова; критичный `applyCriticalMixerSetup()` выполняется без `Mixer BEFORE`, `latch` открывается сразу после критичной записи, диагностический `Mixer AFTER` вынесен в отдельный поток; `mixerCaptureCmd` и `mixerIncallMusicCmd` сериализуются через ту же очередь; `GsmAudioEngine` явно обрабатывает `TIMED_OUT`/`FAILED`.
+- **P2 #6 (объявление медиа готовым при ошибке `pjsua_conf_connect`):** в `native/src/gsm2sip_jni.cpp` добавлен откат `pjsua_conf_disconnect` при ошибке второго направления; в `PjSipEngine.kt` переопределён `Endpoint.onAudioMediaOpCompleted` (`GatewayEndpoint`) и введён `BidirectionalConfConnectTracker` (`PJ_SUCCESS`/`PJ_EEXISTS`), публикующий `onCallMediaActive` только после подтверждения обоих направлений и откатывающий полуоткрытое соединение при сбое.
+- **P2 #7 (потеря восстановления Wi-Fi во время активного звонка):** выделен чистый доменный `NetworkRecoveryTracker.kt` (без `android.*`) и подключён в `GatewayService.kt` к `onLost`, `onAvailable`, `onCapabilitiesChanged` и `onLinkPropertiesChanged` с отложенным `flushDeferredNetworkRecovery()` при переходе моста в `IDLE`.
+- **P2 #8 (ранний `STATE_DISCONNECTING` отправляет `480` до `DisconnectCause`):** в `PjCallOrchestrator.kt` причина читается сначала из `call.details?.disconnectCause`, а при `STATE_DISCONNECTING` в `GSM_DIALING` без причины действует ограниченное ожидание `gsmDisconnectCauseGraceMs = 500 ms` (с немедленным отбоем уже соединённых вызовов и без двойного опроса причины).
+- **P3 #9 (MMI-номер превращался в `484` вместо `403`):** `SipHeaderParser.parseIncomingInvite` выставляет `isMmiCode = true`, пробрасываемый через `SipIncomingInvite` и `PjSipEngine` в `PjCallOrchestrator`, где проверка `403 Forbidden` выполняется раньше `484 Address Incomplete`.
+- **P3 #10 (MOH-пакеты на remote hold продлевали пост-resume RTP-таймаут):** `RtpInactivityMonitor.setHold(..., currentRxPackets)` фиксирует базовый счётчик при выходе из hold; `PjCallOrchestrator` продолжает обновлять `rxPackets` во время remote hold при активном медиапотоке и передаёт актуальный baseline при resume.
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`INVARIANTS OK (76 files checked)`, Windows host CTest `2/2`).
+- Docker `./native/build-pjsip.sh --target=linux-test` — PASS (`3/3` в `1.64 s`, включая `TestEndpoint::onAudioMediaOpCompleted` и `pjsua_conf_connect(port8k, 9999) == PJ_EINVAL`).
+- Docker `./native/build-pjsip.sh --target=android` — PASS (пересобран `app/src/pjsip/jniLibs/arm64-v8a/libpjsua2.so`).
+- Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon` — PASS (`BUILD SUCCESSFUL`, 0 новых предупреждений):
+  - `testPjsipDebugUnitTest`: **119/119** (`PjCallOrchestratorTest=21`, `PjSipEngineSupportTest=6`, `GsmAudioEngineLifecycleTest=2`, `MixerCommandSerializerTest=4`, `NetworkRecoveryTrackerTest=5`, `RtpInactivityMonitorTest=8`, `SipHeaderParserTest=7`, `CallMediaReadinessTrackerTest=4`, и др.);
+  - `testLegacyDebugUnitTest`: **69/69**;
+  - собраны `app-pjsip-debug.apk` и `app-legacy-debug.apk`.

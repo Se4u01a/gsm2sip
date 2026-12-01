@@ -62,4 +62,38 @@ class CallMediaReadinessTrackerTest {
     assertTrue(resumed.mediaActive)
     assertFalse(resumed.mediaOnHold)
   }
+
+  @Test
+  fun resetSipLegClearsPreviousAttemptMediaWhilePreservingGsmActive() {
+    val tracker = CallMediaReadinessTracker()
+    tracker.onGsmActive()
+    tracker.onMediaActive(slot = 2, codec = "PCMA", clockRate = 8000, onHold = false)
+    tracker.onCallConfirmed()
+    assertTrue(tracker.snapshot().isReadyForFullGsmBridge)
+
+    // Retry clears SIP state from attempt #1 while keeping gsmActive intact.
+    tracker.resetSipLeg()
+    val afterReset = tracker.snapshot()
+    assertTrue(afterReset.gsmActive)
+    assertFalse(afterReset.callConfirmed)
+    assertFalse(afterReset.mediaActive)
+    assertFalse(afterReset.mediaOnHold)
+    assertEquals(-1, afterReset.confSlot)
+    assertEquals("", afterReset.codecName)
+    assertEquals(8000, afterReset.clockRateHz)
+    assertFalse(afterReset.isReadyForBridge)
+    assertFalse(afterReset.isReadyForFullGsmBridge)
+
+    // Attempt #2 confirms before its media arrives -> must NOT bridge on stale slot/rate.
+    val at200 = tracker.onCallConfirmed()
+    assertFalse(at200.isReadyForBridge)
+    assertFalse(at200.isReadyForFullGsmBridge)
+
+    // Attempt #2 media arrives with 16000 Hz -> now bridges with attempt #2's parameters.
+    val atMedia2 = tracker.onMediaActive(slot = 5, codec = "G722", clockRate = 16000)
+    assertTrue(atMedia2.isReadyForFullGsmBridge)
+    assertEquals(5, atMedia2.confSlot)
+    assertEquals("G722", atMedia2.codecName)
+    assertEquals(16000, atMedia2.clockRateHz)
+  }
 }

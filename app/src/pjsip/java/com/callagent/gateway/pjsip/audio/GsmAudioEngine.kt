@@ -55,7 +55,9 @@ class GsmAudioEngine(
   private val context: Context,
   private val pipe: AudioFramePipe,
   private val profile: DeviceProfile = GsmCallManager.profile,
-  private val streamStatProvider: (() -> String?)? = null
+  private val streamStatProvider: (() -> String?)? = null,
+  private val initAudioOverride: (() -> Boolean)? = null,
+  private val teardownCleanupHook: (() -> Unit)? = null
 ) : GsmAudioSession {
 
   interface Listener {
@@ -71,14 +73,22 @@ class GsmAudioEngine(
   @Volatile
   override var agentMuted: Boolean = false
 
+  private enum class LifecycleState { NEW, STARTING, RUNNING, STOPPING, STOPPED }
+  private enum class StopAction { NOTIFY_NOW, SPAWN_TEARDOWN, ALREADY_HANDLED }
+
   private val running = AtomicBoolean(false)
   private val stopped = AtomicBoolean(false)
   private val stopNotified = AtomicBoolean(false)
+  private val lifecycleLock = Any()
+  private var lifecycleState = LifecycleState.NEW
   private val resourceLock = Any()
   private val initFinished = CountDownLatch(1)
 
   @Volatile
   private var startThread: Thread? = null
+
+  @Volatile
+  private var callMixerGeneration: Long = 0L
 
   private val portRate: Int = if (pipe.sampleRateHz == 8000) 8000 else 16000
   private val wideband: Boolean = portRate == 16000
@@ -155,26 +165,32 @@ class GsmAudioEngine(
    * Must be called off the main thread and off PJSIP's `sip-control` thread.
    */
   override fun start(): Boolean {
-    if (stopped.get()) {
-      Log.i(TAG, "GsmAudioEngine.start() skipped: already stopped")
-      initFinished.countDown()
-      notifyAudioStopped()
-      return false
+    synchronized(lifecycleLock) {
+      when (lifecycleState) {
+        LifecycleState.STOPPED -> {
+          Log.i(TAG, "GsmAudioEngine.start() skipped: already stopped")
+          initFinished.countDown()
+          return false
+        }
+        LifecycleState.NEW -> {
+          lifecycleState = LifecycleState.STARTING
+          running.set(true)
+          startThread = Thread.currentThread()
+        }
+        else -> {
+          Log.w(TAG, "GsmAudioEngine.start() called in state $lifecycleState")
+          return false
+        }
+      }
     }
-    if (!running.compareAndSet(false, true)) {
-      Log.w(TAG, "GsmAudioEngine.start() called while already running")
-      return false
-    }
-    stopNotified.set(false)
     silentSourceIds.clear()
     downlinkUnderruns = 0L
     uplinkPushedFrames = 0L
-    startThread = Thread.currentThread()
 
     Log.i(TAG, "Starting GsmAudioEngine: portRate=${portRate}Hz gen=${pipe.generation} profile=${profile.name}")
 
     try {
-      val initialized = initAudio()
+      val initialized = initAudioOverride?.invoke() ?: initAudio()
       if (!initialized || !running.get() || stopped.get()) {
         if (!initialized && !stopped.get()) {
           Log.e(TAG, "GsmAudioEngine initAudio() failed — releasing partial state")
@@ -183,10 +199,19 @@ class GsmAudioEngine(
         }
         running.set(false)
         cleanupPartialInit()
+        // Only notify directly if stop() has NOT claimed async teardown ownership.
+        val notifyNow = synchronized(lifecycleLock) {
+          if (lifecycleState == LifecycleState.STARTING) {
+            lifecycleState = LifecycleState.STOPPED
+            true
+          } else {
+            false
+          }
+        }
         if (!initialized && !stopped.get()) {
           listener?.onAudioError("Failed to initialize GSM audio (${profile.name})")
         }
-        if (!stopped.get()) {
+        if (notifyNow) {
           notifyAudioStopped()
         }
         return false
@@ -197,7 +222,16 @@ class GsmAudioEngine(
       }
 
       synchronized(resourceLock) {
-        if (!running.get() || stopped.get()) {
+        val canRun = synchronized(lifecycleLock) {
+          if (lifecycleState == LifecycleState.STARTING && running.get() && !stopped.get()) {
+            lifecycleState = LifecycleState.RUNNING
+            true
+          } else {
+            false
+          }
+        }
+        if (!canRun) {
+          running.set(false)
           cleanupPartialInit()
           return false
         }
@@ -218,11 +252,12 @@ class GsmAudioEngine(
   /**
    * Stop GSM audio cleanly and release all hardware/root resources off the calling thread.
    * Safe to call multiple times or from any thread (including concurrently with [start]).
-   * Guarantees [Listener.onAudioStopped] fires exactly once AFTER hardware resources are released.
+   * Guarantees a single teardown owner and invokes [Listener.onAudioStopped] strictly ONCE
+   * AFTER hardware and HAL cleanup completes.
    */
   override fun stop() {
     stopped.set(true)
-    val wasRunning = running.getAndSet(false)
+    running.set(false)
 
     // Wake initAudio() immediately if it is sleeping in audioRouteSettleDelayMs.
     try {
@@ -230,14 +265,32 @@ class GsmAudioEngine(
     } catch (_: Exception) {
     }
 
-    // Immediately release HAL incall_music and call_state before waiting for worker joins.
-    stopHalAudioImmediately()
-    restoreHalCallParams()
+    val action = synchronized(lifecycleLock) {
+      when (lifecycleState) {
+        LifecycleState.NEW -> {
+          lifecycleState = LifecycleState.STOPPED
+          StopAction.NOTIFY_NOW
+        }
+        LifecycleState.STARTING, LifecycleState.RUNNING -> {
+          lifecycleState = LifecycleState.STOPPING
+          StopAction.SPAWN_TEARDOWN
+        }
+        LifecycleState.STOPPING, LifecycleState.STOPPED -> StopAction.ALREADY_HANDLED
+      }
+    }
 
-    if (!wasRunning) {
+    if (action == StopAction.ALREADY_HANDLED) {
+      return
+    }
+    if (action == StopAction.NOTIFY_NOW) {
+      initFinished.countDown()
       notifyAudioStopped()
       return
     }
+
+    // Immediately release HAL incall_music and call_state before waiting for worker joins.
+    stopHalAudioImmediately()
+    restoreHalCallParams()
 
     // Non-blocking unblock of any already-active AudioRecord/tinycap read.
     val initialCap = synchronized(resourceLock) { capture }
@@ -323,11 +376,16 @@ class GsmAudioEngine(
           }
         }
 
+        teardownCleanupHook?.invoke()
+
         // Re-assert HAL cleanup after AudioTrack release so AudioFlinger does not
         // hold a stale incall_music route during drain.
         stopHalAudioImmediately()
         Log.i(TAG, "GsmAudioEngine stopped cleanly (gen=${pipe.generation})")
       } finally {
+        synchronized(lifecycleLock) {
+          lifecycleState = LifecycleState.STOPPED
+        }
         notifyAudioStopped()
       }
     }, "GSM-Stop-${pipe.generation}").start()
@@ -354,16 +412,32 @@ class GsmAudioEngine(
       if (!running.get()) return false
     }
 
-    // 2b. Wait for GsmCallManager's VolEnforce / batchMixerSetup pass so ALSA controls
+    // 2b. Wait for GsmCallManager's serialized critical mixer setup so ALSA controls
     //     (e.g. SM6150 'Voc Rec Config 2', 'Incall_Music Audio Mixer MultiMedia*') are
     //     applied BEFORE AudioRecord/AudioTrack open and cannot clobber mixerCaptureCmd.
+    callMixerGeneration = GsmCallManager.currentMixerGeneration()
     if (profile.mixerSetupCmd.isNotEmpty()) {
       val waitStartNs = System.nanoTime()
-      val settled = GsmCallManager.awaitMixerSetup(MIXER_SETUP_WAIT_TIMEOUT_MS)
+      val result = GsmCallManager.awaitMixerSetupResult(MIXER_SETUP_WAIT_TIMEOUT_MS)
       val waitedMs = (System.nanoTime() - waitStartNs) / 1_000_000L
       if (!running.get()) return false
-      if (waitedMs >= 10L || !settled) {
-        Log.i(TAG, "Waited ${waitedMs}ms for GSM mixer setup (completed=$settled)")
+      when (result) {
+        GsmCallManager.MixerSetupWaitResult.COMPLETED,
+        GsmCallManager.MixerSetupWaitResult.NOT_NEEDED -> {
+          if (waitedMs >= 10L) {
+            Log.i(TAG, "Waited ${waitedMs}ms for GSM mixer setup ($result)")
+          }
+        }
+        GsmCallManager.MixerSetupWaitResult.TIMED_OUT -> {
+          Log.w(TAG, "GSM mixer setup timed out after ${waitedMs}ms — continuing serialized on GsmMixer")
+          listener?.onAudioError("GSM mixer setup timed out after ${waitedMs}ms")
+        }
+        GsmCallManager.MixerSetupWaitResult.FAILED -> {
+          Log.w(TAG, "GSM mixer setup failed after ${waitedMs}ms — queuing serialized retry")
+          listener?.onAudioError("GSM mixer setup failed after ${waitedMs}ms")
+          val retryCmd = DeviceProfile.resolveCmd(profile.mixerSetupCmd)
+          GsmCallManager.submitCallMixerCommand(callMixerGeneration, "setup-retry", retryCmd)
+        }
       }
       // Re-assert HAL call_state=2 after route/mixer settle so the voice session stays active.
       setHalCallState(2)
@@ -931,17 +1005,11 @@ class GsmAudioEngine(
       return false
     }
 
-    // Re-assert capture mixer commands once the record stream is open (SM6150 MultiMedia9).
+    // Re-assert capture mixer commands once the record stream is open (SM6150 MultiMedia9),
+    // strictly serialized on GsmMixer behind batchMixerSetup and guarded by call generation.
     if (profile.mixerCaptureCmd.isNotEmpty()) {
       val cmd = DeviceProfile.resolveCmd(profile.mixerCaptureCmd)
-      if (cmd.isNotEmpty()) {
-        Thread({
-          val out = RootShell.execForOutput(cmd, timeoutMs = 8_000L)
-          if (out.isNotBlank()) {
-            Log.i(TAG, "Mixer capture: $out")
-          }
-        }, "GSM-MixerCap").start()
-      }
+      GsmCallManager.submitCallMixerCommand(callMixerGeneration, "capture", cmd)
     }
 
     val capRate = captureRate
@@ -1496,13 +1564,7 @@ class GsmAudioEngine(
   private fun enableIncallMusicViaMixer() {
     if (profile.mixerIncallMusicCmd.isEmpty()) return
     val cmd = DeviceProfile.resolveCmd(profile.mixerIncallMusicCmd)
-    if (cmd.isEmpty()) return
-    Thread({
-      val out = RootShell.execForOutput(cmd, timeoutMs = 8_000L)
-      if (out.isNotBlank()) {
-        Log.i(TAG, "Mixer incall_music: $out")
-      }
-    }, "GSM-Mixer").start()
+    GsmCallManager.submitCallMixerCommand(callMixerGeneration, "incall_music", cmd)
   }
 
   private fun stopHalAudioImmediately() {
@@ -1590,7 +1652,7 @@ class GsmAudioEngine(
     private const val TINYPCM_BIN = "/data/local/tmp/tinypcm"
     private const val MAX_PRE_START_DRAIN = 12
     private const val MAX_FALLBACK_LOGS = 5
-    private const val MIXER_SETUP_WAIT_TIMEOUT_MS = 2_500L
+    private const val MIXER_SETUP_WAIT_TIMEOUT_MS = 4_000L
     private const val FADE_IN_DURATION_MS = 5
     private const val ROOT_CAPTURE_ATTEMPTS = 3
     private const val ROOT_CAPTURE_SOURCE_ID = 999
@@ -1602,7 +1664,7 @@ class GsmAudioEngine(
     private const val FIRST_STATS_DELAY_MS = 2_000L
     private const val STATS_INTERVAL_MS = 10_000L
     private const val JOIN_TIMEOUT_MS = 400L
-    private const val INIT_WAIT_TIMEOUT_MS = 2_000L
+    private const val INIT_WAIT_TIMEOUT_MS = 4_500L
 
     private val ROOT_PCM_LOCK = Any()
 

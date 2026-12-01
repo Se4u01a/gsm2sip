@@ -38,10 +38,10 @@ class RtpInactivityMonitor(
    * Arm the monitor when a call enters `BRIDGED` state.
    */
   @Synchronized
-  fun arm(nowMs: Long, initialOnHold: Boolean = false) {
+  fun arm(nowMs: Long, initialOnHold: Boolean = false, initialRxPackets: Long? = null) {
     armed = true
     onHold = initialOnHold
-    lastRxPackets = -1L
+    lastRxPackets = if (initialRxPackets != null && initialRxPackets >= 0L) initialRxPackets else -1L
     lastActivityMs = nowMs
   }
 
@@ -50,16 +50,20 @@ class RtpInactivityMonitor(
    *
    * - Entering hold pauses inactivity detection indefinitely.
    * - Leaving hold grants a fresh [timeoutMs] grace window from [nowMs].
-   * - [lastRxPackets] is preserved across hold/resume so stale pre-hold or MOH
-   *   packet counts never falsely look like fresh post-resume activity, while a
-   *   recreated stream (`rxPackets < lastRxPackets`) resets the baseline cleanly.
+   * - If [currentRxPackets] is provided on transition (e.g. snapshot taken right at
+   *   resume), [lastRxPackets] is re-baselined without extending the window beyond [nowMs],
+   *   so MOH packets received while on hold never look like fresh post-resume activity.
+   * - A recreated stream (`rxPackets < lastRxPackets`) resets the baseline cleanly.
    */
   @Synchronized
-  fun setHold(hold: Boolean, nowMs: Long) {
+  fun setHold(hold: Boolean, nowMs: Long, currentRxPackets: Long? = null) {
     val wasOnHold = onHold
     onHold = hold
     if (hold || wasOnHold) {
       lastActivityMs = nowMs
+      if (currentRxPackets != null && currentRxPackets >= 0L) {
+        lastRxPackets = currentRxPackets
+      }
     }
   }
 

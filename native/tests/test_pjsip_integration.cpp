@@ -10,6 +10,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -29,6 +30,25 @@ void expect(bool cond, const char* expr, int line) {
 }
 
 #define EXPECT(expr) expect((expr), #expr, __LINE__)
+
+class TestEndpoint final : public pj::Endpoint {
+public:
+    std::atomic<int> expectedSrc{-1};
+    std::atomic<int> expectedDst{-1};
+    std::atomic<int> connectCallbackCount{0};
+    std::atomic<int> lastConnectStatus{-1};
+
+    void onAudioMediaOpCompleted(pj::OnAudioMediaOpCompletedParam& prm) override {
+        if (prm.opType == PJMEDIA_CONF_OP_CONNECT_PORTS) {
+            const int src = static_cast<int>(prm.opParam.connectInfo.mediaId);
+            const int dst = static_cast<int>(prm.opParam.connectInfo.targetMediaId);
+            if (src == expectedSrc.load() && dst == expectedDst.load()) {
+                lastConnectStatus.store(static_cast<int>(prm.status));
+                connectCallbackCount.fetch_add(1);
+            }
+        }
+    }
+};
 
 int parsePortFromHostPort(const std::string& hostPort) {
     const size_t colon = hostPort.rfind(':');
@@ -137,7 +157,7 @@ std::string extractAllowHeaderLine(const std::string& sipResponse) {
 
 int main() {
     try {
-        pj::Endpoint ep;
+        TestEndpoint ep;
         ep.libCreate();
 
         pj::EpConfig epCfg;
@@ -270,9 +290,14 @@ int main() {
         EXPECT(port8k.getPortId() >= 0);
         EXPECT(port16k.getPortId() >= 0);
 
+        // Invalid destination slot must be rejected synchronously before queuing.
+        EXPECT(pjsua_conf_connect(port8k.getPortId(), 9999) == PJ_EINVAL);
+
         port8k.resetSession(1u, true);
         port16k.resetSession(1u, true);
 
+        ep.expectedSrc.store(port8k.getPortId());
+        ep.expectedDst.store(port16k.getPortId());
         const pj_status_t connRc = pjsua_conf_connect(port8k.getPortId(), port16k.getPortId());
         EXPECT(connRc == PJ_SUCCESS);
 
@@ -283,6 +308,10 @@ int main() {
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(260));
+
+        // Verify PJSIP 2.18 async onAudioMediaOpCompleted callback reported PJ_SUCCESS.
+        EXPECT(ep.connectCallbackCount.load() >= 1);
+        EXPECT(ep.lastConnectStatus.load() == PJ_SUCCESS);
 
         // Verify 8 kHz uplink drained and 16 kHz downlink received non-zero resampled audio.
         const auto upStats = port8k.uplinkStats();

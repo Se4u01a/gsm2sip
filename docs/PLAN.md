@@ -9,7 +9,7 @@
 
 ### 0.1. Эталон, замер задержки, откат и перезагрузка на Poco X3 NFC
 - **Статус:** `TODO` (ручные полевые работы на устройстве заказчика, код не меняется)
-- **Цель:** снять эталонные логи (`Capture: source=...`, звуковые команды), задержку SIP → GSM, проверить причину пачек RTP (Wi-Fi power save), проверить откат Magisk ZIP и 3 перезагрузки без касания телефона.
+- **Цель:** снять эталонный лог (`Capture: source=...`, звуковые команды), задержку SIP → GSM, проверить причину пачек RTP (Wi-Fi power save), проверить откат Magisk ZIP и 3 перезагрузки без касания телефона.
 - **Критерии приёмки:**
   - сохранены эталонный лог, захваты на телефоне/сервере и медианная задержка SIP → GSM;
   - проверен откат прежним ZIP модуля;
@@ -196,6 +196,28 @@
 - **Критерии приёмки:**
   - `.\tools\Dev.ps1 check` — PASS (`69` файлов, `2/2` host C++ теста);
   - Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon` — PASS (`92/92` pjsip + `57/57` legacy, 0 предупреждений в новом/изменённом коде);
+  - legacy SIP/RTP исходники не изменены.
+
+### R2. Устранение всех 10 замечаний ревью кода (P1/P2/P3) перед полевой приёмкой Этапа 3
+- **Статус:** `DONE`
+- **Зависимости:** `3.2`
+- **Цель:** устранить все 10 подтверждённых замечаний ревью кода (3 × P1, 5 × P2, 2 × P3) в управлении вызовами, GSM-аудио, JNI/PJMEDIA, микшере SM6150, сетевом восстановлении и SIP-парсере с регрессионными автотестами и пересборкой `libpjsua2.so` и APK:
+  1. **(P1)** Отслеживание отменённой попытки исходящего GSM-набора до позднего `InCallService.onCallAdded()` — немедленный отбой осиротевшего `Call` без возможности привязки к следующему SIP-диалогу (`PjCallOrchestrator.kt`).
+  2. **(P1)** Единый владелец остановки `GsmAudioEngine` (`lifecycleLock` + явный конечный автомат `NEW/STARTING/RUNNING/STOPPING/STOPPED`): повторный `stop()` никогда не вызывает `onAudioStopped()` раньше завершения очистки `GSM-Stop` и HAL (`GsmAudioEngine.kt`).
+  3. **(P1)** Отменяемая попытка `PjSipEngine.makeCall()` (`CancelableCallAttempt` + флаг `GatewayCall.abandoned`): при таймауте `sip-control` задача отменяется до `INVITE` либо немедленно завершает созданный в полёте диалог без утечки в `activeCalls` (`PjSipEngine.kt`).
+  4. **(P2)** Сброс SIP-части `CallMediaReadinessTracker` (`resetSipLeg()`) и привязка `scheduleSipAnswerTimeout(gen, handle)` к конкретному `SipCallHandle` перед повтором после `183` + `503` (`CallMediaReadinessTracker.kt`, `PjCallOrchestrator.kt`).
+  5. **(P2)** Сериализация операций микшера (`GsmMixer` executor + `mixerGeneration` guard) с выполнением критичной записи `resolvedSetup` до диагностического readback, снятие `Mixer BEFORE` с критического пути, маршрутизация `mixerCaptureCmd`/`mixerIncallMusicCmd` через ту же очередь и явная обработка таймаута (`GsmCallManager.kt`, `GsmAudioEngine.kt`).
+  6. **(P2)** Откат первого направления `pjsua_conf_connect()` при ошибке второго в `native/src/gsm2sip_jni.cpp` и проверка результата постановки в очередь + асинхронного `Endpoint.onAudioMediaOpCompleted()` для обоих направлений (`BidirectionalConfConnectTracker`) до публикации `onCallMediaActive` в `PjSipEngine.kt`.
+  7. **(P2)** Фиксация потери Wi-Fi и смены IP (`onLost`, `onAvailable`, `onCapabilitiesChanged`, `onLinkPropertiesChanged`) во время активного вызова (`NetworkRecoveryTracker`) и отложенное восстановление при возврате моста в `IDLE` (`GatewayService.kt`).
+  8. **(P2)** Чтение `DisconnectCause` сначала из конкретного `Call.details?.disconnectCause` и ограниченное ожидание причины (500 мс) при `STATE_DISCONNECTING` в `GSM_DIALING` (с сохранением немедленного отбоя уже соединённых вызовов) (`PjCallOrchestrator.kt`).
+  9. **(P3)** Проброс флага `isMmiCode` от `SipHeaderParser` через `SipIncomingInvite` до `PjCallOrchestrator` с ответом `403 Forbidden` вместо `484 Address Incomplete` на сквозном пути входящего `INVITE` (`SipHeaderParser.kt`, `SipModels.kt`, `PjSipEngine.kt`, `PjCallOrchestrator.kt`).
+  10. **(P3)** Обновление счётчика `rxPackets` во время remote hold (при активном медиапотоке) и фиксация базового счётчика в момент resume (`RtpInactivityMonitor.setHold(..., currentRxPackets)`), чтобы MOH-пакеты не продлевали 30-секундное окно RTP-таймаута (`RtpInactivityMonitor.kt`, `PjCallOrchestrator.kt`).
+- **Критерии приёмки (выполнено):**
+  - все 10 замечаний покрыты детерминированными unit-/integration-тестами (включая все 4 целевых сценария ревью);
+  - `.\tools\Dev.ps1 check` — PASS (`76` управляемых файлов, `2/2` host C++ теста);
+  - Docker `./native/build-pjsip.sh --target=linux-test` — PASS (`3/3` в `1.64 s`, включая `TestEndpoint::onAudioMediaOpCompleted` и `pjsua_conf_connect` error check);
+  - Docker `./native/build-pjsip.sh --target=android` — PASS (пересобран `app/src/pjsip/jniLibs/arm64-v8a/libpjsua2.so`);
+  - Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon` — PASS (`119/119` pjsip + `69/69` legacy, 0 новых предупреждений);
   - legacy SIP/RTP исходники не изменены.
 
 ---

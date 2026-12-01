@@ -26,6 +26,7 @@ import org.pjsip.pjsua2.EpConfig
 import org.pjsip.pjsua2.IpChangeParam
 import org.pjsip.pjsua2.LogEntry
 import org.pjsip.pjsua2.LogWriter
+import org.pjsip.pjsua2.OnAudioMediaOpCompletedParam
 import org.pjsip.pjsua2.OnCallMediaStateParam
 import org.pjsip.pjsua2.OnCallReplaceRequestParam
 import org.pjsip.pjsua2.OnCallRxOfferParam
@@ -43,6 +44,7 @@ import org.pjsip.pjsua2.ToneDescVector
 import org.pjsip.pjsua2.ToneGenerator
 import org.pjsip.pjsua2.TransportConfig
 import org.pjsip.pjsua2.pj_log_decoration
+import org.pjsip.pjsua2.pjmedia_conf_op_type
 import org.pjsip.pjsua2.pjmedia_srtp_use
 import org.pjsip.pjsua2.pjmedia_type
 import org.pjsip.pjsua2.pjsip_inv_state
@@ -291,8 +293,11 @@ class PjSipEngine : SipEngine {
 
   override fun makeCall(targetNumber: String, callerNumber: String?): SipCallHandle? {
     if (!started.get() || stopping.get()) return null
+    val attempt = CancelableCallAttempt<SipCallHandle>()
+    var future: Future<SipCallHandle?>? = null
     return try {
-      val future = submitOnControl(Callable<SipCallHandle?> {
+      future = submitOnControl(Callable<SipCallHandle?> {
+        if (attempt.isAbandoned() || stopping.get() || !started.get()) return@Callable null
         ensureThreadRegistered()
         val acc = account ?: return@Callable null
         val cfg = activeConfig ?: return@Callable null
@@ -313,6 +318,10 @@ class PjSipEngine : SipEngine {
         prm.txOption.headers = headers
 
         val dstUri = SipHeaderParser.buildTargetSipUri(targetNumber, cfg.server, cfg.port)
+        if (attempt.isAbandoned() || stopping.get()) {
+          safeDeleteCall(call)
+          return@Callable null
+        }
         emitLog("Outgoing SIP INVITE -> $dstUri (PAI=${paiHeader.hValue})")
         try {
           call.makeCall(dstUri, prm)
@@ -323,11 +332,39 @@ class PjSipEngine : SipEngine {
 
         val callId = call.id
         call.boundCallId = callId
+        val handle = SipCallHandle(callId = callId, generation = generation)
+        if (!attempt.tryComplete(handle) || stopping.get()) {
+          // Caller timed out while INVITE was being sent: hang up immediately and suppress
+          // listener callbacks while waiting for PJSIP DISCONNECTED cleanup.
+          call.abandoned = true
+          activeCalls[callId] = call
+          emitLog("WARN: makeCall timed out in flight (callId=$callId) — hanging up abandoned SIP dialog")
+          try {
+            call.hangup(CallOpParam(false))
+          } catch (e: Exception) {
+            Log.w(TAG, "Hangup of abandoned callId=$callId failed: ${e.message}")
+            if (activeCalls.remove(callId, call)) {
+              safeDeleteCall(call)
+            }
+          }
+          return@Callable null
+        }
+
         activeCalls[callId] = call
-        SipCallHandle(callId = callId, generation = generation)
+        handle
       }) ?: return null
       future.get(OP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
     } catch (e: Exception) {
+      future?.cancel(false)
+      val completedHandle = attempt.markAbandoned()
+      if (completedHandle != null) {
+        emitLog("WARN: makeCall completed after timeout (callId=${completedHandle.callId}) — hanging up")
+        postCallOp(completedHandle, "abandonAfterTimeout") { call ->
+          call.abandoned = true
+          call.disconnectCallAudio()
+          call.hangup(CallOpParam(false))
+        }
+      }
       Log.e(TAG, "makeCall failed: ${e.message}", e)
       emitLog("ERROR: makeCall failed: ${e.message}")
       null
@@ -418,7 +455,7 @@ class PjSipEngine : SipEngine {
     val nativeInfo = PjSipNativeBridge.loadAndVerify()
     emitLog("Native library verified: $nativeInfo")
 
-    val ep = Endpoint()
+    val ep = GatewayEndpoint()
     ep.libCreate()
     endpoint = ep
 
@@ -785,14 +822,42 @@ class PjSipEngine : SipEngine {
         rawSipMessage = rawMsg,
         sourceAddress = srcAddr,
         destinationNumber = parsed.destinationNumber,
-        outboundCallerId = parsed.outboundCallerId
+        outboundCallerId = parsed.outboundCallerId,
+        isMmiCode = parsed.isMmiCode
       )
+      val dstLabel = when {
+        parsed.isMmiCode -> "<mmi-forbidden>"
+        parsed.destinationNumber != null -> parsed.destinationNumber
+        else -> "<missing>"
+      }
       emitLog(
         "Incoming SIP INVITE callId=$callId from=$srcAddr " +
-          "dst=${parsed.destinationNumber ?: "<missing>"} cid=${parsed.outboundCallerId ?: "<none>"}"
+          "dst=$dstLabel cid=${parsed.outboundCallerId ?: "<none>"}"
       )
       listener?.onIncomingCall(invite)
     }
+  }
+
+  private inner class GatewayEndpoint : Endpoint() {
+    override fun onAudioMediaOpCompleted(prm: OnAudioMediaOpCompletedParam) {
+      if (stopping.get()) return
+      if (prm.opType != pjmedia_conf_op_type.PJMEDIA_CONF_OP_CONNECT_PORTS) return
+      val ci = prm.opParam?.connectInfo ?: return
+      val srcSlot = ci.mediaId.toInt()
+      val dstSlot = ci.targetMediaId.toInt()
+      val status = prm.status
+      for ((_, call) in activeCalls) {
+        if (call.onConfConnectCompleted(srcSlot, dstSlot, status)) {
+          break
+        }
+      }
+    }
+  }
+
+  private enum class AudioConnectOutcome {
+    CONNECTED_NOW,
+    PENDING_ASYNC,
+    FAILED
   }
 
   private inner class GatewayCall(
@@ -803,11 +868,16 @@ class PjSipEngine : SipEngine {
 
     @Volatile
     var boundCallId: Int = callId
+
+    @Volatile
+    var abandoned: Boolean = false
+
     private val audioLock = Any()
     private var connectedSlot: Int = -1
     private var boundPortRate: Int = 0
     private var activeMediaIdx: Int = -1
     private var connectedMedia: AudioMedia? = null
+    private val connectTracker = BidirectionalConfConnectTracker()
 
     fun currentActiveMediaIdx(): Int = synchronized(audioLock) { activeMediaIdx }
 
@@ -824,21 +894,25 @@ class PjSipEngine : SipEngine {
       val statusCode = ci.lastStatusCode
       val reason = ci.lastReason ?: ""
 
-      val progress = when (ci.state) {
-        pjsip_inv_state.PJSIP_INV_STATE_CALLING -> SipCallProgressState.CALLING
-        pjsip_inv_state.PJSIP_INV_STATE_EARLY -> SipCallProgressState.EARLY
-        pjsip_inv_state.PJSIP_INV_STATE_CONNECTING -> SipCallProgressState.CONNECTING
-        pjsip_inv_state.PJSIP_INV_STATE_CONFIRMED -> SipCallProgressState.CONFIRMED
-        pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED -> SipCallProgressState.DISCONNECTED
-        else -> null
-      }
+      if (!abandoned) {
+        val progress = when (ci.state) {
+          pjsip_inv_state.PJSIP_INV_STATE_CALLING -> SipCallProgressState.CALLING
+          pjsip_inv_state.PJSIP_INV_STATE_EARLY -> SipCallProgressState.EARLY
+          pjsip_inv_state.PJSIP_INV_STATE_CONNECTING -> SipCallProgressState.CONNECTING
+          pjsip_inv_state.PJSIP_INV_STATE_CONFIRMED -> SipCallProgressState.CONFIRMED
+          pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED -> SipCallProgressState.DISCONNECTED
+          else -> null
+        }
 
-      if (progress != null) {
-        listener?.onCallProgress(handle, progress, statusCode, reason)
+        if (progress != null) {
+          listener?.onCallProgress(handle, progress, statusCode, reason)
+        }
       }
 
       if (ci.state == pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED) {
-        listener?.onCallEnded(SipCallEndInfo(handle, statusCode, reason))
+        if (!abandoned) {
+          listener?.onCallEnded(SipCallEndInfo(handle, statusCode, reason))
+        }
         // NEVER delete this Call synchronously inside onCallState; post to sip-control.
         executeOnControl {
           ensureThreadRegistered()
@@ -851,6 +925,7 @@ class PjSipEngine : SipEngine {
     }
 
     override fun onCallMediaState(prm: OnCallMediaStateParam) {
+      if (abandoned) return
       val ci: CallInfo = try {
         info
       } catch (e: Exception) {
@@ -861,7 +936,7 @@ class PjSipEngine : SipEngine {
       val id = if (ci.id >= 0) ci.id else boundCallId
       val handle = SipCallHandle(callId = id, generation = generation)
       val mediaVec = ci.media
-      var activeAudioFound = false
+      var audioHandled = false
 
       for (i in 0 until mediaVec.size) {
         val cmi = mediaVec[i]
@@ -876,11 +951,23 @@ class PjSipEngine : SipEngine {
             val codecName = si.codecName ?: "unknown"
             val clockRate = si.codecClockRate.toInt().let { if (it > 0) it else 8000 }
 
-            val reportedRate = connectCallAudio(am, slot, i, clockRate)
-            activeAudioFound = true
-            val stateLabel = if (isRemoteHold) "REMOTE_HOLD" else "ACTIVE"
-            emitLog("Media $stateLabel callId=$id slot=$slot codec=$codecName/${clockRate}Hz portRate=${reportedRate}Hz")
-            listener?.onCallMediaActive(handle, slot, codecName, reportedRate, onHold = isRemoteHold)
+            val (outcome, reportedRate) = connectCallAudio(am, slot, i, codecName, clockRate, isRemoteHold)
+            when (outcome) {
+              AudioConnectOutcome.CONNECTED_NOW -> {
+                audioHandled = true
+                val stateLabel = if (isRemoteHold) "REMOTE_HOLD" else "ACTIVE"
+                emitLog("Media $stateLabel callId=$id slot=$slot codec=$codecName/${clockRate}Hz portRate=${reportedRate}Hz")
+                listener?.onCallMediaActive(handle, slot, codecName, reportedRate, onHold = isRemoteHold)
+              }
+              AudioConnectOutcome.PENDING_ASYNC -> {
+                // Media readiness will be published once onAudioMediaOpCompleted confirms
+                // BOTH conference directions succeeded.
+                audioHandled = true
+              }
+              AudioConnectOutcome.FAILED -> {
+                emitLog("ERROR: Media connect failed callId=$id slot=$slot codec=$codecName/${clockRate}Hz")
+              }
+            }
             break
           } catch (e: Exception) {
             Log.w(TAG, "Failed connecting audio media idx=$i: ${e.message}")
@@ -888,13 +975,76 @@ class PjSipEngine : SipEngine {
         }
       }
 
-      if (!activeAudioFound) {
+      if (!audioHandled) {
         disconnectCallAudio()
         listener?.onCallMediaInactive(handle)
       }
     }
 
+    fun onConfConnectCompleted(srcSlot: Int, dstSlot: Int, status: Int): Boolean {
+      val result: Pair<BidirectionalConfConnectTracker.StepResult, BidirectionalConfConnectTracker.Pending?>
+      val id: Int
+      synchronized(audioLock) {
+        result = connectTracker.onConnectCompleted(srcSlot, dstSlot, status)
+        id = boundCallId
+        if (result.first == BidirectionalConfConnectTracker.StepResult.READY) {
+          val pending = result.second
+          if (pending != null) {
+            connectedSlot = pending.callSlot
+            activeMediaIdx = pending.mediaIdx
+          }
+        } else if (result.first == BidirectionalConfConnectTracker.StepResult.FAILED) {
+          connectedSlot = -1
+          activeMediaIdx = -1
+        }
+      }
+
+      val (step, pending) = result
+      when (step) {
+        BidirectionalConfConnectTracker.StepResult.IGNORED -> return false
+        BidirectionalConfConnectTracker.StepResult.PENDING -> return true
+        BidirectionalConfConnectTracker.StepResult.READY -> {
+          if (pending != null && !abandoned && !stopping.get()) {
+            val handle = SipCallHandle(callId = id, generation = generation)
+            val stateLabel = if (pending.isRemoteHold) "REMOTE_HOLD" else "ACTIVE"
+            emitLog(
+              "Media $stateLabel callId=$id slot=${pending.callSlot} " +
+                "codec=${pending.codecName}/${pending.clockRateHz}Hz portRate=${pending.reportedRateHz}Hz"
+            )
+            listener?.onCallMediaActive(
+              handle,
+              pending.callSlot,
+              pending.codecName,
+              pending.reportedRateHz,
+              onHold = pending.isRemoteHold
+            )
+          }
+          return true
+        }
+        BidirectionalConfConnectTracker.StepResult.FAILED -> {
+          if (pending != null) {
+            emitLog(
+              "ERROR: Conference connect failed callId=$id ($srcSlot->$dstSlot status=$status) — rolling back slot=${pending.callSlot}"
+            )
+            // Roll back any remaining half-duplex direction off the media thread.
+            executeOnControl {
+              ensureThreadRegistered()
+              try {
+                PjSipNativeBridge.disconnectAudioPortFromCall(pending.reportedRateHz, pending.callSlot)
+              } catch (_: Exception) {
+              }
+            }
+            if (!abandoned && !stopping.get()) {
+              listener?.onCallMediaInactive(SipCallHandle(callId = id, generation = generation))
+            }
+          }
+          return true
+        }
+      }
+    }
+
     override fun onDtmfEvent(prm: OnDtmfEventParam) {
+      if (abandoned) return
       val digitStr = prm.digit ?: return
       if (digitStr.isEmpty()) return
       val id = boundCallId
@@ -958,7 +1108,14 @@ class PjSipEngine : SipEngine {
       }
     }
 
-    private fun connectCallAudio(am: AudioMedia, slot: Int, mediaIdx: Int, clockRateHz: Int): Int {
+    private fun connectCallAudio(
+      am: AudioMedia,
+      slot: Int,
+      mediaIdx: Int,
+      codecName: String,
+      clockRateHz: Int,
+      isRemoteHold: Boolean
+    ): Pair<AudioConnectOutcome, Int> {
       synchronized(audioLock) {
         val normalizedRate = if (clockRateHz == 8000) 8000 else 16000
         if (stopping.get()) {
@@ -966,7 +1123,7 @@ class PjSipEngine : SipEngine {
             am.delete()
           } catch (_: Exception) {
           }
-          return if (boundPortRate > 0) boundPortRate else normalizedRate
+          return AudioConnectOutcome.FAILED to (if (boundPortRate > 0) boundPortRate else normalizedRate)
         }
         val mode = activeConfig?.stage1AudioMode ?: Stage1AudioMode.GSM_BRIDGE
 
@@ -983,38 +1140,68 @@ class PjSipEngine : SipEngine {
               boundPortRate = normalizedRate
               PjSipNativeBridge.resetAudioSession(boundPortRate, generation.toInt(), true)
             }
-            if (connectedSlot != slot) {
-              if (connectedSlot >= 0) {
-                try {
-                  PjSipNativeBridge.disconnectAudioPortFromCall(boundPortRate, connectedSlot)
-                } catch (_: Exception) {
-                }
-              }
-              PjSipNativeBridge.connectAudioPortToCall(boundPortRate, slot)
-              connectedSlot = slot
+            if (connectedSlot == slot && !connectTracker.hasPending()) {
+              activeMediaIdx = mediaIdx
+              return AudioConnectOutcome.CONNECTED_NOW to boundPortRate
             }
-            activeMediaIdx = mediaIdx
-            return boundPortRate
+            if (connectTracker.updateIfSameSlot(slot, mediaIdx, codecName, clockRateHz, isRemoteHold)) {
+              return AudioConnectOutcome.PENDING_ASYNC to boundPortRate
+            }
+
+            // Disconnect any previous confirmed or in-flight slot before connecting the new slot.
+            disconnectCallAudioLocked()
+
+            val portId = PjSipNativeBridge.getAudioPortId(boundPortRate)
+            if (portId < 0 || slot < 0) {
+              Log.e(TAG, "Invalid conference port IDs: portId=$portId callSlot=$slot rate=$boundPortRate")
+              return AudioConnectOutcome.FAILED to boundPortRate
+            }
+
+            // Register pending state BEFORE enqueuing so an immediate conference tick matches it.
+            connectTracker.begin(
+              portId = portId,
+              callSlot = slot,
+              mediaIdx = mediaIdx,
+              codecName = codecName,
+              clockRateHz = clockRateHz,
+              reportedRateHz = boundPortRate,
+              isRemoteHold = isRemoteHold
+            )
+            val rc = PjSipNativeBridge.connectAudioPortToCall(boundPortRate, slot)
+            if (rc != BidirectionalConfConnectTracker.PJ_SUCCESS) {
+              connectTracker.clear()
+              Log.e(TAG, "connectAudioPortToCall(rate=$boundPortRate, slot=$slot) failed with status=$rc")
+              return AudioConnectOutcome.FAILED to boundPortRate
+            }
+            return AudioConnectOutcome.PENDING_ASYNC to boundPortRate
           }
 
           Stage1AudioMode.TONE -> {
             disconnectCallAudioLocked()
+            val tg = toneGenerator
+            if (tg == null) {
+              try {
+                am.delete()
+              } catch (_: Exception) {
+              }
+              return AudioConnectOutcome.FAILED to normalizedRate
+            }
+            tg.startTransmit(am)
             connectedSlot = slot
             activeMediaIdx = mediaIdx
             boundPortRate = normalizedRate
-            toneGenerator?.startTransmit(am)
             connectedMedia = am
-            return normalizedRate
+            return AudioConnectOutcome.CONNECTED_NOW to normalizedRate
           }
 
           Stage1AudioMode.LOOPBACK -> {
             disconnectCallAudioLocked()
+            am.startTransmit(am)
             connectedSlot = slot
             activeMediaIdx = mediaIdx
             boundPortRate = normalizedRate
-            am.startTransmit(am)
             connectedMedia = am
-            return normalizedRate
+            return AudioConnectOutcome.CONNECTED_NOW to normalizedRate
           }
         }
       }
@@ -1027,9 +1214,10 @@ class PjSipEngine : SipEngine {
     }
 
     private fun disconnectCallAudioLocked() {
+      val pending = connectTracker.clear()
       val slot = connectedSlot
       val media = connectedMedia
-      if (slot < 0 && media == null) {
+      if (slot < 0 && pending == null && media == null) {
         activeMediaIdx = -1
         return
       }
@@ -1061,6 +1249,12 @@ class PjSipEngine : SipEngine {
           if (slot >= 0 && boundPortRate > 0) {
             try {
               PjSipNativeBridge.disconnectAudioPortFromCall(boundPortRate, slot)
+            } catch (_: Exception) {
+            }
+          }
+          if (pending != null && pending.callSlot != slot && pending.reportedRateHz > 0) {
+            try {
+              PjSipNativeBridge.disconnectAudioPortFromCall(pending.reportedRateHz, pending.callSlot)
             } catch (_: Exception) {
             }
           }
