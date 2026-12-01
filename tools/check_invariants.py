@@ -253,9 +253,9 @@ def check_scripts_and_git_modes(errors: list[str]) -> None:
                 "[SCRIPT] tools/push-config.sh must not pass inline `su -c \"...\"` to `adb shell`; "
                 "pipe script into `su -c sh` via heredoc"
             )
-        if 'shell "su -c sh" <<' not in text:
+        if 'shell -T su <<' not in text:
             errors.append(
-                '[SCRIPT] tools/push-config.sh must execute root commands via `shell "su -c sh" <<`'
+                '[SCRIPT] tools/push-config.sh must execute root commands via `shell -T su <<`'
             )
 
     # R4-07 regression: documented executable scripts must have Git index mode 100755.

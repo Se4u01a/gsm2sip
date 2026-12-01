@@ -77,12 +77,11 @@ run_adb() {
 echo "Pushing ${LOCAL_INI} -> ${STAGE_PATH} ..."
 run_adb push "${LOCAL_INI}" "${STAGE_PATH}" >/dev/null
 
-# Pipe the entire installation script into a single root shell (`su -c sh`) over stdin.
-# Passing a multiline `su -c "..."` argument to `adb shell` loses local shell quoting when
-# `adb shell` concatenates arguments for `/system/bin/sh -c`, causing lines after the first
-# newline to run unprivileged as `shell`.
+# Script goes to the root shell via stdin with PTY disabled (-T):
+# "adb shell" drops local quoting for multiline 'su -c "..."', and PTY allocation
+# can hang or mangle stdin/EOF when piping commands into Magisk su.
 echo "Installing atomically into ${CFG_PATH} (0600, app UID:GID, SELinux restorecon) ..."
-run_adb shell "su -c sh" <<'EOF'
+run_adb shell -T su <<'EOF'
 set -e
 PKG="com.callagent.gateway"
 FILES_DIR="/data/user/0/${PKG}/files"
@@ -114,11 +113,10 @@ EOF
 
 if [[ "${TRIGGER_RELOAD}" -eq 1 ]]; then
   echo "Triggering explicit reload intent (complementing FileObserver) ..."
-  run_adb shell "su -c sh" <<'EOF'
+  run_adb shell -T su <<'EOF' || echo "WARN: reload intent failed" >&2
 PKG="com.callagent.gateway"
 am start-foreground-service -n "${PKG}/.service.GatewayService" -a "com.callagent.gateway.RELOAD_CONFIG" >/dev/null 2>&1 \
-  || am startservice -n "${PKG}/.service.GatewayService" -a "com.callagent.gateway.RELOAD_CONFIG" >/dev/null 2>&1 \
-  || true
+  || am startservice -n "${PKG}/.service.GatewayService" -a "com.callagent.gateway.RELOAD_CONFIG" >/dev/null 2>&1
 EOF
 fi
 

@@ -436,3 +436,13 @@
   - `gateway.apk` (`12M`): SHA-256 `de62894be40f488adb4b105e12f04124e7876a43726b1ad7acced8deaa780f62`
   - `gateway-magisk.zip` (`8.9M`): SHA-256 `deb1eb0188857d46dfd17a402cab046a2ad4bf7b60608434dd50452f26707fe4`
 - Полевая проверка на реальном Poco X3 NFC (с Magisk и на чистой установке APK) ожидает прогона на устройстве.
+
+## 2026-12-01 — Обновление `tools/push-config.sh` на `adb shell -T su`
+
+### Изменения
+- В `tools/push-config.sh` переведены оба вызова root-оболочки на `run_adb shell -T su <<'EOF'` (отключение PTY флагом `-T` предотвращает зависания/артефакты PTY при передаче скрипта в Magisk `su` через stdin) и добавлено явное предупреждение `WARN: reload intent failed` при сбое `am start-foreground-service`/`am startservice`, с сохранением поддержки `--serial`/`-s`, `--no-reload`, кавычек `<<'EOF'` и Git-режима `100755`.
+- Синхронизирован инвариант `check_scripts_and_git_modes` в `tools/check_invariants.py` (`shell -T su <<`) и документация (`docs/ARCHITECTURE.md`, `docs/STATUS.md`, `docs/TESTING.md`).
+
+### Проверки
+- `.\tools\Dev.ps1 check` — PASS (`104` файла, Python `5/5`, Windows CTest `2/2`).
+- Docker Linux `bash -n tools/push-config.sh` + функциональный прогон `tools/push-config.sh` со stub-`adb` (подтверждены вызовы `shell -T su`, `--serial`, `--no-reload`, предупреждение при сбое reload и Git-режим `100755`).
