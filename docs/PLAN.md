@@ -236,11 +236,32 @@
 
 ---
 
-## Этап 4 — INI-конфигурация, безопасное перечитывание, файловые логи, удаление обычного GUI (`planned`)
+## Этап 4 — INI-конфигурация, безопасное перечитывание, файловые логи, удаление обычного GUI
 
 ### 4.1. INI-конфиг, атомарный reload, файловые логи с ротацией, служебная Activity
-- **Статус:** `TODO`
-- **Зависимости:** приёмка Этапа 3
+- **Статус:** `DONE`
+- **Зависимости:** `3.3`
+- **Цель:** перевести `pjsip`-флейвор с `SharedPreferences` и интерактивного GUI на единый INI-файл с безопасным атомарным перечитыванием, ротируемыми файловыми логами с маскированием секретов и минимальной служебной Activity (ТЗ §4.1–4.4), сохранив полную работоспособность `legacy`-флейвора до Этапа 5:
+  1. **INI-конфигурация (`[sip]`, `[security]`, `[media]`, `[gsm]`, `[audio]`, `[sms]`, `[logging]`, `[recovery]`):**
+     - строгий парсер и валидатор (синтаксис, дубликаты, типы, диапазоны, перечисления, неизвестные секции/ключи, запрет `codec`/`call_monitor`, запрет заглушек `callagent.pro`/`+49123123123123`, запрет MMI `*`/`#` в номерах SIM, отказ при `sip_tls=true`/`srtp_enabled=true` без тихого fallback);
+     - размещение в приватном каталоге приложения `/data/user/0/com.callagent.gateway/files/config/gateway.ini` (права `0600`), скрипт `tools/push-config.sh` с сохранением владельца UID:GID, прав `0600`, SELinux-контекста (`restorecon`) и атомарным `mv`, шаблон `docs/gateway.ini.example`;
+     - однократная миграция из `SharedPreferences("gateway")` (без потери `SmsStore`/`SmsOutbox`/`CallLogStore` и без переноса `codec`, `call_monitor` и заглушек).
+  2. **Безопасное атомарное перечитывание (`ConfigReloadController` + `GatewayConfigManager`):**
+     - наблюдение за каталогом `files/config/` (`FileObserver` + debounce `300 ms` + дедупликация по SHA-256) и ручной триггер `ACTION_RELOAD_CONFIG` / `ACTION_APPLY_CONFIG`;
+     - все 5 сценариев ТЗ §4.2: ошибка на старте → режим ожидания валидного INI с автозапуском при исправлении; ошибка в работе → сохранение последней валидной конфигурации; правки во время активного звонка → очередь последней валидной версии и применение сразу на `IDLE` (неразрушающие правки логирования/громкости применяются сразу); локальный сбой применения → откат на предыдущую рабочую конфигурацию; недоступность SIP-сервера → конфиг не откатывается.
+  3. **Файловые логи с ротацией и маскирование секретов (`LogRedactor`, `RotatingFileLogWriter`, `GatewayLog`):**
+     - запись в `logcat` и ротируемые файлы `files/logs/gateway.log[.1..N]` (`0600`, строгий лимит `max_file_size_kb * max_files`);
+     - формат строки `YYYY-MM-DD HH:MM:SS.SSS LEVEL [call=<id|->] [TAG] message`;
+     - обязательная редактура паролей, `Authorization`/`Proxy-Authorization`, SRTP `a=crypto inline:...` и тела SIP `MESSAGE`/SMS; трассировка SIP-пакетов только при `logging.sip_trace = true` (и с маскированием); `audio.dump_audio = false` по умолчанию.
+  4. **Удаление обычного GUI в `pjsip`-флейворе:**
+     - перенос legacy GUI `MainActivity` в `app/src/legacy/` без изменения поведения `legacy`-флейвора;
+     - минимальная read-only служебная `MainActivity` в `app/src/pjsip/`: запускает `GatewayService` в состоянии TOP (сохраняя `BOOT_COMPLETED` -> root `am start` -> `PROCESS_CAPABILITY_FOREGROUND_MICROPHONE` для `targetSdk 34` и `ACTION_DIAL` для Default Dialer), отображает только статус/пути конфига и логов без ручного набора, USSD, mute, Snoop, истории вызовов и редактора настроек.
+- **Критерии приёмки (выполнено):**
+  - чистые доменные пакеты `com.callagent.gateway.config` и `com.callagent.gateway.logging` не импортируют `android.*` и `org.pjsip.*` (`python tools/check_invariants.py` — `96` файлов, PASS);
+  - добавлено 20 детерминированных unit-/Robolectric-тестов (`GatewayIniParserAndValidatorTest=6`, `SharedPrefsMigratorTest=2`, `ConfigReloadControllerTest=5`, `LogRedactorAndFileWriterTest=3`, `GatewayConfigManagerTest=2`, `ServiceMainActivityTest=2`);
+  - `.\tools\Dev.ps1 check` — PASS (`96` управляемых файлов, `2/2` host C++ теста);
+  - Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon --warning-mode=summary` — PASS (`145/145` pjsip + `87/87` legacy, 0 новых предупреждений);
+  - `app-pjsip-debug.apk`: `android:extractNativeLibs=false`, `zipalign -c -v 4` OK, `dexdump` подтверждает наличие Stage 4 классов и `0` legacy SIP/RTP классов; legacy SIP/RTP исходники не изменены.
 
 ---
 

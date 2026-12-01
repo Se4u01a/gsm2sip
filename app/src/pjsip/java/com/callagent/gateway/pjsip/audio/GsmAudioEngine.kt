@@ -66,7 +66,8 @@ class GsmAudioEngine(
   private val routeSettleDelayProvider: (Long) -> Long = { GsmCallManager.remainingRouteSettleDelayMs(it) },
   private val mixerSetupAwaitProvider: (Long) -> GsmCallManager.MixerSetupWaitResult = {
     GsmCallManager.awaitMixerSetupResult(it)
-  }
+  },
+  private val dumpAudio: Boolean = false
 ) : GsmAudioSession {
 
   interface Listener {
@@ -160,7 +161,7 @@ class GsmAudioEngine(
 
   private val silentSourceIds = mutableSetOf<Int>()
 
-  private val dumpOn: Boolean = File(context.filesDir, "dump_audio").exists()
+  private val dumpOn: Boolean = dumpAudio || File(context.filesDir, "dump_audio").exists()
   private var capDump: FileOutputStream? = null
   private var playDump: FileOutputStream? = null
 

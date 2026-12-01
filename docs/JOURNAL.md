@@ -289,3 +289,29 @@
   - `testPjsipDebugUnitTest`: **125/125** (`MixerCommandSerializerTest=6`, `GsmAudioEngineLifecycleTest=5`, `PjCallOrchestratorTest=22`, и все остальные);
   - `testLegacyDebugUnitTest`: **71/71**;
   - собраны свежие `app-pjsip-debug.apk` и `app-legacy-debug.apk`.
+## 2026-12-01 — 4.1: INI-конфигурация, атомарный reload, файловые логи и headless служебная Activity
+
+### Цель и архитектурные решения
+Выполнен Этап 4 миграции (ТЗ §4.1–4.4) для `pjsip`-флейвора при полном сохранении обратной совместимости `legacy`-флейвора (legacy SIP/RTP и исходный GUI `MainActivity` в `app/src/legacy/`):
+- **Чистые доменные пакеты `config/` и `logging/` (без `android.*` и `org.pjsip.*`, проверяется `check_invariants.py`):**
+  - `GatewayIniParser`, `GatewayIniConfig` (8 секций: `[sip]`, `[security]`, `[media]`, `[gsm]`, `[audio]`, `[sms]`, `[logging]`, `[recovery]`), `GatewayIniValidator` (запрет неизвестных секций/ключей, дубликатов, удалённых `codec`/`call_monitor`, заглушек `callagent.pro`/`+49123123123123`, MMI `*`/`#` и `sip_tls=true`/`srtp_enabled=true` без тихого fallback);
+  - `SharedPrefsMigrator` — однократная миграция из `SharedPreferences("gateway")` без переноса `codec`/`call_monitor`/заглушек и без затрагивания `SmsStore`/`SmsOutbox`/`CallLogStore`;
+  - `ConfigReloadController` — детерминированный конечный автомат для всех 5 сценариев ТЗ §4.2 (startup wait при ошибке, сохранение рабочего конфига при ошибке в работе, коалесцирование и отложенное применение во время активного звонка с мгновенным live-применением неразрушающих параметров, откат при локальном сбое применения, отсутствие отката при недоступности SIP-сервера);
+  - `LogLevel`, `LogRedactor` (редактура паролей, Digest `Authorization`/`Proxy-Authorization`, SRTP `a=crypto inline:...`, полей текста SMS и тела SIP `MESSAGE`) и `RotatingFileLogWriter` (формат `YYYY-MM-DD HH:MM:SS.SSS LEVEL [call=<id|->] [TAG] message`, права `0600`, жёсткая ротация `maxFileSizeBytes * maxFiles`, live `updatePolicy`).
+- **Интеграция в Android-слой и операторские инструменты:**
+  - `GatewayConfigManager` (`files/config/gateway.ini` `0600`, `FileObserver` каталога с debounce `300 ms` и SHA-256 дедупликацией) + `GatewayLog` (единый вывод в `logcat` и ротируемые файлы `files/logs/gateway.log[.1..N]`, `currentCallId`, маскированный `sip_trace`);
+  - `GatewayService` и `BootReceiver` переведены на INI-жизненный цикл в `pjsip`-флейворе (`SipGatewayRuntimeFactory.usesIniConfig = true`), включая `ACTION_RELOAD_CONFIG`, режим ожидания валидного конфига на старте, отложенное применение на `IDLE` и автоматический откат при локальной ошибке `runtime.start()`;
+  - `PjSipEngine` применяет настраиваемые границы backoff регистрации и направляет логи/трассировку PJSIP в `GatewayLog`; `PjCallOrchestrator` обновляет `GatewayLog.currentCallId`, использует `[audio].dump_audio` и провайдеры актуальных параметров; `GsmCallManager` и `DeviceProfile.forName()` поддерживают `[audio].profile`;
+  - исходный GUI `MainActivity` перенесён в `app/src/legacy/java/com/callagent/gateway/MainActivity.kt`; для `pjsip` создана минимальная headless/read-only `MainActivity` на базе `android.app.Activity` (без AppCompat и без интерактивных контролов — только для `BOOT_COMPLETED` -> root `am start` -> `PROCESS_CAPABILITY_FOREGROUND_MICROPHONE` и `ACTION_DIAL` Default Dialer);
+  - добавлены шаблон `docs/gateway.ini.example` (валидируется `check_invariants.py`) и скрипт атомарной доставки `tools/push-config.sh` (сохранение UID:GID, `0600`, `restorecon`, атомарный `mv`, опциональный `RELOAD_CONFIG`).
+
+### Диагностика в ходе реализации
+- Первая версия `app/src/pjsip/.../MainActivity.kt` наследовала `AppCompatActivity`, что в Robolectric без `isIncludeAndroidResources = true` вызывало `Resources$NotFoundException` / `IllegalStateException` при создании темы AppCompat. Перевод на чистую `android.app.Activity` (при `minSdk = 26` стандартные `checkSelfPermission`/`requestPermissions` доступны напрямую) устранил лишнюю зависимость от темы и оверхед AppCompat для headless служебной Activity, и оба теста `ServiceMainActivityTest` (включая проверку рендера `STATUS_ACTION`) прошли чисто.
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`INVARIANTS OK (96 files checked)`, Windows host CTest `2/2`).
+- Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `1m 29s`, 0 новых предупреждений):
+  - `testPjsipDebugUnitTest`: **145/145** (`GatewayIniParserAndValidatorTest=6`, `SharedPrefsMigratorTest=2`, `ConfigReloadControllerTest=5`, `LogRedactorAndFileWriterTest=3`, `GatewayConfigManagerTest=2`, `ServiceMainActivityTest=2`, плюс все 125 тестов Этапов 1–3);
+  - `testLegacyDebugUnitTest`: **87/87**;
+  - собраны `app-pjsip-debug.apk` и `app-legacy-debug.apk`.
+- Верификация `app-pjsip-debug.apk` в Docker: `android:extractNativeLibs=false`, `zipalign -c -v 4` OK, `lib/arm64-v8a/{libpjsua2.so,libc++_shared.so}`, `dexdump` подтвердил наличие Stage 4 классов и `0` legacy SIP/RTP классов.

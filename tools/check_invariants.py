@@ -19,11 +19,15 @@ MANAGED_FILES = [
     ".githooks/pre-commit",
     "tools/check_invariants.py",
     "tools/Dev.ps1",
+    "tools/push-config.sh",
     "build.sh",
     "setup.sh",
     "gradlew",
     "app/build.gradle.kts",
     "app/src/main/java/com/callagent/gateway/service/GatewayService.kt",
+    "app/src/main/java/com/callagent/gateway/service/GatewayLog.kt",
+    "app/src/main/java/com/callagent/gateway/service/GatewayConfigManager.kt",
+    "app/src/main/java/com/callagent/gateway/service/BootReceiver.kt",
     "app/src/main/java/com/callagent/gateway/service/DefaultDialerHelper.kt",
     "app/src/test/java/com/callagent/gateway/service/DefaultDialerHelperTest.kt",
     "app/src/main/java/com/callagent/gateway/gsm/GsmCallManager.kt",
@@ -36,7 +40,11 @@ MANAGED_DIRS = [
     "native/src",
     "native/tests",
     "app/src/main/java/com/callagent/gateway/sip/engine",
+    "app/src/main/java/com/callagent/gateway/config",
+    "app/src/main/java/com/callagent/gateway/logging",
     "app/src/test/java/com/callagent/gateway/sip/engine",
+    "app/src/test/java/com/callagent/gateway/config",
+    "app/src/test/java/com/callagent/gateway/logging",
     "app/src/pjsip",
     "app/src/legacy",
     "app/src/testPjsip",
@@ -54,7 +62,7 @@ CRLF_EXTS = {".ps1", ".ini", ".cmd"}
 TEXT_EXTS = {
     ".h", ".hpp", ".c", ".cpp", ".kt", ".kts", ".java", ".xml", ".sh",
     ".py", ".md", ".json", ".yml", ".yaml", ".toml", ".ps1", ".ini",
-    ".txt", ".map",
+    ".txt", ".map", ".example",
 }
 TEXT_NAMES = {
     "Dockerfile", "CMakeLists.txt", "pre-commit", "gradlew",
@@ -158,19 +166,25 @@ def check_architecture_boundaries(errors: list[str]) -> None:
                         f"[ARCH] Single-stack violation: {rel} imports legacy {sym}"
                     )
 
-    # 3. Domain sip/engine layer must not import android.* or org.pjsip.*
-    engine_dir = ROOT / "app/src/main/java/com/callagent/gateway/sip/engine"
-    if engine_dir.is_dir():
-        for p in engine_dir.rglob("*.kt"):
+    # 3. Pure domain packages (sip/engine, config, logging) must not import android.* or org.pjsip.*
+    for domain_rel in (
+        "app/src/main/java/com/callagent/gateway/sip/engine",
+        "app/src/main/java/com/callagent/gateway/config",
+        "app/src/main/java/com/callagent/gateway/logging",
+    ):
+        domain_dir = ROOT / domain_rel
+        if not domain_dir.is_dir():
+            continue
+        for p in domain_dir.rglob("*.kt"):
             rel = p.relative_to(ROOT).as_posix()
             text = p.read_text(encoding="utf-8")
             if re.search(r"^\s*import\s+android\.", text, re.MULTILINE):
                 errors.append(
-                    f"[DOMAIN] Pure sip.engine file must not import android.*: {rel}"
+                    f"[DOMAIN] Pure domain file must not import android.*: {rel}"
                 )
             if re.search(r"^\s*import\s+org\.pjsip\.", text, re.MULTILINE):
                 errors.append(
-                    f"[DOMAIN] Pure sip.engine file must not import org.pjsip.*: {rel}"
+                    f"[DOMAIN] Pure domain file must not import org.pjsip.*: {rel}"
                 )
 
 
@@ -220,6 +234,20 @@ def check_native_contracts(errors: list[str]) -> None:
             errors.append("[NATIVE] frame_queue.hpp must not include pjlib/pjmedia headers")
 
 
+def check_config_template(errors: list[str]) -> None:
+    tpl = ROOT / "docs/gateway.ini.example"
+    if not tpl.is_file():
+        errors.append("[CONFIG] Missing required INI template: docs/gateway.ini.example")
+        return
+    text = tpl.read_text(encoding="utf-8")
+    for sec in ("[sip]", "[security]", "[media]", "[gsm]", "[audio]", "[sms]", "[logging]", "[recovery]"):
+        if sec not in text:
+            errors.append(f"[CONFIG] docs/gateway.ini.example missing section {sec}")
+    for forbidden in ("callagent.pro", "+49123123123123"):
+        if forbidden in text:
+            errors.append(f"[CONFIG] docs/gateway.ini.example must not contain placeholder '{forbidden}'")
+
+
 def check_docs_sanity(errors: list[str]) -> None:
     placeholder_re = re.compile(r"<(?:укажи|укажите|команда|пример|ссылка)")
     for rel in (
@@ -249,6 +277,7 @@ def main() -> int:
     checked_count = check_file_hygiene(errors)
     check_architecture_boundaries(errors)
     check_native_contracts(errors)
+    check_config_template(errors)
     check_docs_sanity(errors)
 
     elapsed_ms = (time.monotonic() - t0) * 1000.0

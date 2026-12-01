@@ -1,6 +1,7 @@
 package com.callagent.gateway.pjsip
 
 import android.util.Log
+import com.callagent.gateway.service.GatewayLog
 import com.callagent.gateway.sip.engine.RegistrationBackoffPolicy
 import com.callagent.gateway.sip.engine.SipCallEndInfo
 import com.callagent.gateway.sip.engine.SipCallHandle
@@ -96,7 +97,8 @@ class PjSipEngine : SipEngine {
 
   private val started = AtomicBoolean(false)
   private val stopping = AtomicBoolean(false)
-  private val backoff = RegistrationBackoffPolicy()
+  @Volatile
+  private var backoff = RegistrationBackoffPolicy()
   private val nextDialogGeneration = AtomicLong()
 
   @Volatile
@@ -179,6 +181,10 @@ class PjSipEngine : SipEngine {
 
     val normalized = valid.normalized
     activeConfig = normalized
+    backoff = RegistrationBackoffPolicy(
+      initialDelayMs = normalized.regBackoffInitialSec * 1000L,
+      maxDelayMs = normalized.regBackoffMaxSec * 1000L
+    )
     stopping.set(false)
 
     val future = submitOnControl(Callable<Unit> {
@@ -758,11 +764,19 @@ class PjSipEngine : SipEngine {
     override fun write(entry: LogEntry) {
       val msg = entry.msg?.trim() ?: return
       if (msg.isEmpty()) return
+      val isSipWireTrace = msg.contains("SIP/2.0") ||
+        msg.contains("--begin msg--") ||
+        msg.contains("TX ") && msg.contains(" bytes ") ||
+        msg.contains("RX ") && msg.contains(" bytes ")
+      if (isSipWireTrace) {
+        GatewayLog.sipTrace(PJ_LOG_TAG, msg)
+        return
+      }
       when {
-        entry.level <= 1 -> Log.e(PJ_LOG_TAG, msg)
-        entry.level == 2 -> Log.w(PJ_LOG_TAG, msg)
-        entry.level == 3 -> Log.i(PJ_LOG_TAG, msg)
-        else -> Log.d(PJ_LOG_TAG, msg)
+        entry.level <= 1 -> GatewayLog.e(PJ_LOG_TAG, msg)
+        entry.level == 2 -> GatewayLog.w(PJ_LOG_TAG, msg)
+        entry.level == 3 -> GatewayLog.i(PJ_LOG_TAG, msg)
+        else -> GatewayLog.d(PJ_LOG_TAG, msg)
       }
     }
   }

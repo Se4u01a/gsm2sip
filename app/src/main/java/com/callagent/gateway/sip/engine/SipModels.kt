@@ -32,7 +32,10 @@ data class SipConfig(
   val srtpEnabled: Boolean = false,
   val stunEnabled: Boolean = false,
   val smsForwardSip: Boolean = false,
-  val stage1AudioMode: Stage1AudioMode = Stage1AudioMode.GSM_BRIDGE
+  val stage1AudioMode: Stage1AudioMode = Stage1AudioMode.GSM_BRIDGE,
+  val regBackoffInitialSec: Int = 15,
+  val regBackoffMaxSec: Int = 300,
+  val sipTraceEnabled: Boolean = false
 )
 
 data class SipCallHandle(

@@ -1,0 +1,90 @@
+# gsm2sip gateway configuration template (Stage 4 / PJSIP 2.18)
+#
+# Target path on Android device (app-private, chmod 0600):
+#   /data/user/0/com.callagent.gateway/files/config/gateway.ini
+#
+# Safe atomic deployment from workstation (preserves UID:GID, 0600, SELinux context):
+#   ./tools/push-config.sh /path/to/gateway.ini
+#
+# Notes:
+#  - Every key must reside inside one of the 8 sections below.
+#  - Unknown sections/keys, invalid types/ranges, and legacy removed keys
+#    (`codec`, `call_monitor`) fail strict validation; during runtime the gateway
+#    keeps running on the last accepted valid configuration.
+#  - Values starting with `"` support `\"` and `\\`; unquoted values preserve `#` and `;`
+#    so SIP passwords containing punctuation are not truncated.
+
+[sip]
+# Required: IP address or hostname of the FreeSWITCH / SIP server.
+server = 172.16.10.113
+# SIP server port (1..65535).
+port = 5160
+# Required: SIP account username.
+user = gsm2sip
+# SIP account password (never logged).
+pass = replace-with-strong-password
+# Local SIP UDP+TCP listening port on the handset (1024..65535).
+local_port = 5062
+# Automatically register on boot / service startup.
+autoconnect = true
+# REGISTER Expires in seconds (60..86400).
+registration_expires_sec = 1800
+
+[security]
+# MVP enforces LAN/VPN UDP+TCP without TLS/SRTP. Setting either true fails
+# validation explicitly without silent fallback to cleartext.
+sip_tls = false
+srtp_enabled = false
+use_stun = false
+
+[media]
+# RTP port pool (rtp_port_start + rtp_port_range <= 65535).
+rtp_port_start = 30000
+rtp_port_range = 10000
+# Hold-aware RTP inactivity timeout in seconds (5..600).
+rtp_inactivity_timeout_sec = 30
+# Audio mode: gsm (production) | silence | tone | loopback (diagnostics only).
+stage1_audio_mode = gsm
+# Diagnostic flag: answer incoming SIP without dialing GSM (keep false in production).
+stage1_sip_only = false
+
+[gsm]
+# Optional gateway SIM number (E.164 or national digits; MMI */# forbidden).
+# own_number = +79000000000
+# Optional dual-SIM overrides (slot 0 = SIM 1, slot 1 = SIM 2).
+# own_number_slot_0 = +79000000001
+# own_number_slot_1 = +79000000002
+# Outgoing GSM dial timeout in seconds (10..120).
+dial_timeout_sec = 45
+
+[audio]
+# Hardware audio profile: auto | sm6150 | msm8930 | exynos9820 | gs201 | mt6753 | generic_qualcomm | generic_exynos | generic
+profile = auto
+# Agent-to-caller uplink volume trim in steps (-3..3).
+agent_vol_step = 0
+# Extra audio diagnostic logging.
+audio_diag = false
+# Raw PCM audio dump to filesDir (MUST remain false in production).
+dump_audio = false
+
+[sms]
+# Outbound/inbound SIP MESSAGE forwarding is disabled in PJSIP MVP (405 Method Not Allowed).
+sms_forward_sip = false
+translit_ascii = false
+
+[logging]
+# Minimum log level: DEBUG | INFO | WARN | ERROR
+level = INFO
+# Diagnostic SIP wire traces (masked by LogRedactor; keep false in production).
+sip_trace = false
+# Maximum size of a single rotating log file in KB (64..16384).
+max_file_size_kb = 1024
+# Total rotating log files kept in files/logs/ (1..20).
+max_files = 5
+
+[recovery]
+# Registration exponential backoff window in seconds (initial <= max).
+reg_backoff_initial_sec = 15
+reg_backoff_max_sec = 300
+# Brief screen wake to trigger Wi-Fi rescan when network is lost while screen is off.
+screen_off_wifi_rescue = true

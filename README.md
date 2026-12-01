@@ -12,12 +12,13 @@ Bridges Android phone to any SIP server as GSM Gateway
 |--------|-----------------|----------|
 | <img src="screen1.png" width="300"> | <img src="screen2.png" width="300"> | <img src="screen3.png" width="300"> |
 
-## PJSIP 2.18 Migration (Stages 1–3 Complete — Audio Bridge, Full Scenarios & RFC Matrix Ready)
+## PJSIP 2.18 Migration (Stages 1–4 Complete — Audio Bridge, Full Scenarios, INI Config & Headless Mode Ready)
 
-Stages 1, 2, and 3 of migrating the SIP/RTP stack to **PJSIP 2.18** (`bd4a7189`) are implemented while keeping the legacy stack untouched for rollback via Gradle product flavors (`pjsip` vs `legacy` — only one SIP stack per APK):
+Stages 1–4 of migrating the SIP/RTP stack to **PJSIP 2.18** (`bd4a7189`) are implemented while keeping the legacy stack and legacy GUI untouched for rollback via Gradle product flavors (`pjsip` vs `legacy` — only one SIP stack per APK):
 
-- **Default `pjsip` audio mode:** full bidirectional GSM↔SIP audio (`GsmAudioEngine` + `PlaybackPacer` ↔ PJSIP `GsmAudioPort` 8/16 kHz, Qualcomm HAL drain wait, 10-second telemetry). Diagnostic Stage 1 modes (`tone`, `loopback`, `silence`) remain selectable via `stage1_audio_mode` preference.
+- **Default `pjsip` audio mode:** full bidirectional GSM↔SIP audio (`GsmAudioEngine` + `PlaybackPacer` ↔ PJSIP `GsmAudioPort` 8/16 kHz, Qualcomm HAL drain wait, early SM6150 capture start, 10-second telemetry). Diagnostic Stage 1 modes (`tone`, `loopback`, `silence`) remain selectable via `[media].stage1_audio_mode` in `gateway.ini`.
 - **Stage 3 call scenarios & resilience:** RFC 3261 disconnect-cause mapping (`486`/`603`/`404`/`484`/`403`/`480`/`503`/`487`), `STATE_DISCONNECTING` + 250 ms GSM watchdog, 30 s no-provisional / 70 s answer timeouts with `183` early media, RFC 4028 Session Timers, audio-only `re-INVITE`/`UPDATE` guard (no `m=text`), hold-aware 30 s RTP inactivity watchdog, RFC 4733 DTMF deduplication, and Wi-Fi same-IP recovery.
+- **Stage 4 INI config, rotating logs & headless mode (`pjsip` flavor):** single private config `/data/user/0/com.callagent.gateway/files/config/gateway.ini` (`0600`, template in `docs/gateway.ini.example`, atomic delivery via `tools/push-config.sh`), 5-mode safe atomic reload (including active-call deferral and local apply rollback), secret-redacted rotating logs in `files/logs/gateway.log[.1..N]`, and a minimal read-only service `MainActivity` (legacy interactive GUI remains in `legacy` flavor until Stage 5).
 
 - **Подробная инструкция по сборке под телефон и установке через Magisk:** см. раздел [Build](#build).
 - **Project docs:** see `docs/STATUS.md`, `docs/PLAN.md`, `docs/ARCHITECTURE.md`, `docs/RFC_MATRIX.md`, `docs/TESTING.md`, and `docs/JOURNAL.md`.
@@ -368,7 +369,7 @@ Building from source is only needed to change something; see below.
 
 | Flavor | Стек | Архитектура и Android | Когда выбирать |
 |---|---|---|---|
-| `pjsip` *(по умолчанию)* | **PJSIP 2.18** (`bd4a7189`, нативный `libpjsua2.so` + `libc++_shared.so`) | `arm64-v8a`, Android 8.0+ (`minSdk 26`) | Тестирование нового стека (Этап 1: регистрация, входящие/исходящие вызовы, DTMF RFC 4733, тестовый звук tone/loopback/silence; голосовой мост GSM↔SIP подключается на Этапе 2) |
+| `pjsip` *(по умолчанию)* | **PJSIP 2.18** (`bd4a7189`, нативный `libpjsua2.so` + `libc++_shared.so`) | `arm64-v8a`, Android 8.0+ (`minSdk 26`) | Новый стек (Этапы 1–4: полноценный голосовой мост GSM↔SIP, RFC-сценарии, INI-конфиг `gateway.ini`, ротируемые файловые логи, headless служебная Activity) |
 | `legacy` | Исходный Kotlin SIP/RTP-стек | Любая (без нативных `.so` в APK) | Полноценный голосовой мост GSM↔SIP прямо сейчас, резервная сборка для отката или 32-битные телефоны (`armeabi-v7a`, например Galaxy S4 Mini) |
 
 И два типа сборки:
@@ -568,9 +569,14 @@ unzip -l gateway-magisk.zip | grep "Gateway.apk"
 3. **Установите через Magisk:** откройте **Magisk Manager → Modules → Install from storage**, выберите `/sdcard/Download/gateway-magisk.zip` и нажмите **Reboot** (или выполните `adb reboot`).
 4. **Не выполняйте `adb install gateway.apk` поверх Magisk-модуля.** При установке через `adb install` Android помещает копию APK в `/data/app`, что конфликтует с привилегированным `/system/priv-app/Gateway/Gateway.apk` и может лишить приложение системного разрешения `CAPTURE_AUDIO_OUTPUT`. Обновляйте приложение только повторной установкой `gateway-magisk.zip` (а если ранее ставили вручную через `adb install` — предварительно удалите пользовательское обновление: `adb uninstall com.callagent.gateway`).
 5. **Настройка после перезагрузки:**
-   - Назначьте приложением для звонков по умолчанию: `Settings → Apps → Default apps → Phone app → gsm2sip`.
-   - Откройте настройки приложения (шестерёнка в правом верхнем углу) и задайте SIP-сервер, порт, логин, пароль и **Own Number** (номер SIM в международном формате, например `+4915112345678`; на dual-SIM — для каждого слота).
-   - **Важно для `pjsip` (Stage 1 MVP):** убедитесь, что **SIP TLS** (`sip_tls`) и **SRTP** (`srtp_enabled`) **выключены** — в MVP они намеренно отключены, и при включении любой из опций движок откажется запускаться с явной ошибкой валидации (без скрытого отката на незашифрованный трафик). Адрес SIP-сервера также не должен оставаться пустым или плейсхолдером `callagent.pro`.
+   - Назначьте приложением для звонков по умолчанию: `Settings → Apps → Default apps → Phone app → gsm2sip` (в `pjsip`-сборке `GatewayService` также умеет восстанавливать роль Default Dialer через root).
+   - **Для `pjsip`-сборки (Этап 4, headless INI):** заполните конфиг на основе `docs/gateway.ini.example` (SIP-сервер, порт, логин, пароль, `own_number_slot_0` и при наличии `own_number_slot_1`) и доставьте его атомарно на телефон:
+     ```bash
+     ./tools/push-config.sh ./gateway.ini
+     ```
+     Если ранее на телефоне была настроена legacy-версия (`SharedPreferences`), при первом запуске выполнится однократная миграция в `/data/user/0/com.callagent.gateway/files/config/gateway.ini` (`0600`).
+   - **Для `legacy`-сборки:** откройте настройки приложения (шестерёнка в правом верхнем углу) и задайте SIP-сервер, порт, логин, пароль и **Own Number**.
+   - **Важно для `pjsip` (MVP):** `[security].sip_tls` и `[security].srtp_enabled` должны быть `false` — при включении любой из опций шлюз откажется запускаться с явной ошибкой валидации (без скрытого отката на незашифрованный трафик). Адрес SIP-сервера также не может быть пустым или плейсхолдером `callagent.pro`.
 6. **Проверка логов по USB (`adb logcat`):**
    ```bash
    # Для pjsip-сборки:

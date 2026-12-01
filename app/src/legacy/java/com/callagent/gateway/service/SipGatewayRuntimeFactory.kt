@@ -4,12 +4,13 @@ import android.content.Context
 import android.net.Network
 import android.util.Log
 import com.callagent.gateway.bridge.CallOrchestrator
+import com.callagent.gateway.config.GatewayIniConfig
 import com.callagent.gateway.net.StunClient
 import com.callagent.gateway.sip.SipBuilder
 import com.callagent.gateway.sip.SipClient
-import com.callagent.gateway.sip.engine.SipGatewayRuntime
 import com.callagent.gateway.sip.engine.BridgeListener
 import com.callagent.gateway.sip.engine.BridgeState
+import com.callagent.gateway.sip.engine.SipGatewayRuntime
 import java.util.UUID
 
 /**
@@ -20,6 +21,7 @@ import java.util.UUID
  */
 object SipGatewayRuntimeFactory {
   const val supportsSipMessages = true
+  const val usesIniConfig = false
 
   private const val TAG = "LegacySipRuntime"
 
@@ -33,7 +35,8 @@ object SipGatewayRuntimeFactory {
     activeNetwork: Network?,
     orchestratorListener: BridgeListener,
     logCallback: (String) -> Unit,
-    onConnectionLost: () -> Unit
+    onConnectionLost: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") iniConfig: GatewayIniConfig? = null
   ): SipGatewayRuntime {
     val prefs = service.getSharedPreferences("gateway", Context.MODE_PRIVATE)
     SipBuilder.codecMode = prefs.getString("codec", "g722") ?: "g722"

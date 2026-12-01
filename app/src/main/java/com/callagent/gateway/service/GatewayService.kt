@@ -34,6 +34,8 @@ import com.callagent.gateway.sip.engine.BridgeListener
 import com.callagent.gateway.sip.engine.BridgeState
 import com.callagent.gateway.sip.engine.NetworkRecoveryTracker
 import com.callagent.gateway.gsm.GsmCallManager
+import com.callagent.gateway.config.ConfigReloadController
+import com.callagent.gateway.config.GatewayIniConfig
 import com.callagent.gateway.sip.engine.SipGatewayRuntime
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -64,6 +66,12 @@ class GatewayService : Service() {
     private var cfgUser = ""
     private var cfgPass = ""
     private val networkRecovery = NetworkRecoveryTracker()
+    private var configManager: GatewayConfigManager? = null
+    @Volatile private var activeIniConfig: GatewayIniConfig? = null
+    @Volatile private var screenOffWifiRescueEnabled: Boolean = true
+    @Volatile private var configStatusLabel: String = "UNINITIALIZED"
+    @Volatile private var configErrorSummary: String = ""
+    @Volatile private var lastInitFailureMessage: String = ""
 
     // ── Call tracking ───────────────────────────────────
     private var onlineSince = 0L
@@ -253,6 +261,7 @@ class GatewayService : Service() {
      * while the network stays gone.
      */
     private fun scheduleScreenOffRescue() {
+        if (!screenOffWifiRescueEnabled) return
         if (rescueScheduled) return
         rescueScheduled = true
         rescueHandler.postDelayed({
@@ -368,14 +377,21 @@ class GatewayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        GatewayLog.init(this)
         createNotificationChannel()
         registerNetworkCallback()
         RootShell.init()
+        if (SipGatewayRuntimeFactory.usesIniConfig) {
+            val mgr = GatewayConfigManager(this)
+            configManager = mgr
+            mgr.ensureMigratedOnce()
+            mgr.startWatching { handleIniReloadEvent(reason = "file-observer") }
+        }
         thread(name = "notif-setup") {
             applyNotificationVisibility()
             silenceDefaultSmsApp()
         }
-        Log.i(TAG, "GatewayService created")
+        GatewayLog.i(TAG, "GatewayService created (v${BuildConfig.VERSION_NAME}/${BuildConfig.SIP_STACK})")
     }
 
     /**
@@ -496,7 +512,20 @@ class GatewayService : Service() {
                     reconnect()
                 }
             }
-            ACTION_APPLY_CONFIG -> applyConfigChange()
+            ACTION_APPLY_CONFIG -> {
+                if (SipGatewayRuntimeFactory.usesIniConfig) {
+                    handleIniReloadEvent(reason = "apply-intent")
+                } else {
+                    applyConfigChange()
+                }
+            }
+            ACTION_RELOAD_CONFIG -> {
+                if (SipGatewayRuntimeFactory.usesIniConfig) {
+                    handleIniReloadEvent(reason = "reload-intent")
+                } else {
+                    applyConfigChange()
+                }
+            }
             ACTION_SMS_SEND -> {
                 startForeground(activeNotificationId(), buildNotification(notifState))
                 dispatchOutbox()
@@ -955,13 +984,20 @@ class GatewayService : Service() {
      * single legacy value whenever the SIM cannot be resolved.
      */
     private fun ownNumberForSub(subId: Int): String {
+        val slot = if (subId >= 0) {
+            runCatching {
+                getSystemService(android.telephony.SubscriptionManager::class.java)
+                    ?.getActiveSubscriptionInfo(subId)?.simSlotIndex
+            }.getOrNull()
+        } else {
+            null
+        }
+        activeIniConfig?.let { ini ->
+            return ini.gsm.resolveOwnNumberForSlot(slot)
+        }
         val prefs = getSharedPreferences("gateway", MODE_PRIVATE)
         val fallback = prefs.getString("own_number", "")?.trim().orEmpty()
-        if (subId < 0) return fallback
-        val slot = runCatching {
-            getSystemService(android.telephony.SubscriptionManager::class.java)
-                ?.getActiveSubscriptionInfo(subId)?.simSlotIndex
-        }.getOrNull() ?: return fallback
+        if (slot == null) return fallback
         return prefs.getString("own_number_slot_$slot", "")?.trim()
             ?.ifEmpty { null } ?: fallback
     }
@@ -1085,6 +1121,12 @@ class GatewayService : Service() {
     private fun broadcastCurrentStatus() {
         val stateName = sipRuntime?.bridgeStateName ?: BridgeState.IDLE.name
         val registered = sipRuntime?.isRegistered == true
+        if (SipGatewayRuntimeFactory.usesIniConfig && sipRuntime == null &&
+            (configStatusLabel == "WAITING_FOR_CONFIG" || configStatusLabel == "CONFIG_ERROR")
+        ) {
+            broadcastStatus("CONFIG_ERROR", configErrorSummary.ifBlank { "Waiting for valid gateway.ini" })
+            return
+        }
         val info = when {
             stopped -> "Stopped"
             stateName == BridgeState.IDLE.name && registered -> "SIP registered"
@@ -1103,7 +1145,313 @@ class GatewayService : Service() {
         broadcastStatus(sipRuntime?.bridgeStateName ?: "IDLE", "Stats reloaded")
     }
 
+    private fun ensureForegroundAndLocks(state: NotifState, statusText: String) {
+        notifStatusText = statusText
+        notifState = state
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                activeNotificationId(),
+                buildNotification(state, statusText),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } else {
+            startForeground(
+                activeNotificationId(),
+                buildNotification(state, statusText)
+            )
+        }
+        if (wakeLock == null || wifiLock == null) {
+            acquireLocks()
+        }
+    }
+
+    private fun applyLiveSettings(cfg: GatewayIniConfig) {
+        GatewayLog.configure(
+            level = cfg.logging.level,
+            sipTrace = cfg.logging.sipTrace,
+            maxFileSizeKb = cfg.logging.maxFileSizeKb,
+            maxFiles = cfg.logging.maxFiles
+        )
+        GsmCallManager.agentVolumeStep = cfg.audio.agentVolStep
+        GsmCallManager.setProfileOverride(cfg.audio.profile)
+        screenOffWifiRescueEnabled = cfg.recovery.screenOffWifiRescue
+    }
+
+    private fun startGatewayFromIni(intent: Intent?) {
+        if (!stopped && (sipRuntime != null || initializing.get())) {
+            GatewayLog.i(TAG, "startGatewayFromIni: already running, skipping restart")
+            broadcastCurrentStatus()
+            return
+        }
+        stopped = false
+        fatalConfigError = false
+        onlineSince = 0L
+        val totals = CallLogStore.getTotals(this)
+        incomingCalls = totals.inCalls
+        incomingDurationSec = totals.inDurationSec
+        outgoingCalls = totals.outCalls
+        outgoingDurationSec = totals.outDurationSec
+        currentCallStart = 0L
+        currentAttemptStart = 0L
+
+        val mgr = configManager ?: GatewayConfigManager(this).also {
+            configManager = it
+            it.ensureMigratedOnce()
+            it.startWatching { handleIniReloadEvent(reason = "file-observer") }
+        }
+        val bootLaunch = intent?.getBooleanExtra(EXTRA_BOOT_LAUNCH, false) == true
+
+        when (val action = mgr.evaluateDiskConfig(callActive = false)) {
+            is ConfigReloadController.Action.WaitForValidConfig -> {
+                val err = action.errors.joinToString("; ")
+                configStatusLabel = "WAITING_FOR_CONFIG"
+                configErrorSummary = err
+                fatalConfigError = true
+                ensureForegroundAndLocks(NotifState.ERROR, "Waiting for gateway.ini")
+                GatewayLog.e(TAG, "Waiting for valid gateway.ini: $err")
+                broadcastLog("ERROR: Waiting for valid gateway.ini — $err")
+                broadcastStatus("CONFIG_ERROR", err)
+            }
+            is ConfigReloadController.Action.ApplyInitial -> {
+                for (w in action.warnings) broadcastLog("WARN: $w")
+                applyLiveSettings(action.config)
+                if (!action.config.sip.autoconnect && bootLaunch) {
+                    mgr.controller.onApplySucceeded(action.config, action.fingerprint)
+                    activeIniConfig = action.config
+                    configStatusLabel = "AUTOCONNECT_OFF"
+                    configErrorSummary = ""
+                    ensureForegroundAndLocks(NotifState.WARN, "Standby (autoconnect=false)")
+                    broadcastLog("INI loaded (autoconnect=false on boot): ${action.config.toRedactedSummary()}")
+                    broadcastStatus("STOPPED", "autoconnect=false in gateway.ini")
+                    return
+                }
+                ensureForegroundAndLocks(NotifState.WARN, "Connecting")
+                launchIniApply(
+                    target = action.config,
+                    fingerprint = action.fingerprint,
+                    previous = null,
+                    forceAppOps = true
+                )
+            }
+            is ConfigReloadController.Action.ApplyLiveOnly -> {
+                for (w in action.warnings) broadcastLog("WARN: $w")
+                applyLiveSettings(action.config)
+                activeIniConfig = action.config
+                configStatusLabel = "OK"
+                configErrorSummary = ""
+                ensureForegroundAndLocks(NotifState.WARN, "Connecting")
+                launchIniApply(
+                    target = action.config,
+                    fingerprint = action.fingerprint,
+                    previous = null,
+                    forceAppOps = true
+                )
+            }
+            is ConfigReloadController.Action.ApplyRestart -> {
+                for (w in action.warnings) broadcastLog("WARN: $w")
+                ensureForegroundAndLocks(NotifState.WARN, "Connecting")
+                launchIniApply(
+                    target = action.next,
+                    fingerprint = action.fingerprint,
+                    previous = action.previous,
+                    forceAppOps = true
+                )
+            }
+            is ConfigReloadController.Action.NoChange -> {
+                val cfg = mgr.activeConfig
+                if (cfg != null) {
+                    ensureForegroundAndLocks(NotifState.WARN, "Connecting")
+                    launchIniApply(
+                        target = cfg,
+                        fingerprint = mgr.controller.activeFingerprint.orEmpty(),
+                        previous = null,
+                        forceAppOps = true
+                    )
+                }
+            }
+            else -> {}
+        }
+    }
+
+    private fun handleIniReloadEvent(reason: String) {
+        if (!SipGatewayRuntimeFactory.usesIniConfig) return
+        val mgr = configManager ?: return
+        val callActive = sipRuntime?.isCallActive == true
+        when (val action = mgr.evaluateDiskConfig(callActive)) {
+            is ConfigReloadController.Action.NoChange -> {
+                GatewayLog.d(TAG, "INI reload ($reason): no change")
+            }
+            is ConfigReloadController.Action.WaitForValidConfig -> {
+                val err = action.errors.joinToString("; ")
+                configStatusLabel = "WAITING_FOR_CONFIG"
+                configErrorSummary = err
+                fatalConfigError = true
+                GatewayLog.e(TAG, "INI invalid at startup ($reason): $err")
+                broadcastLog("ERROR: Invalid gateway.ini ($reason) — $err")
+                runCatching { updateNotification(NotifState.ERROR, "Waiting for gateway.ini") }
+                broadcastStatus("CONFIG_ERROR", err)
+            }
+            is ConfigReloadController.Action.KeepActiveOnError -> {
+                val err = action.errors.joinToString("; ")
+                configStatusLabel = "CONFIG_ERROR"
+                configErrorSummary = err
+                GatewayLog.e(TAG, "INI reload rejected ($reason), keeping active config: $err")
+                broadcastLog("ERROR: INI reload rejected ($reason), keeping active config — $err")
+                broadcastCurrentStatus()
+            }
+            is ConfigReloadController.Action.ApplyLiveOnly -> {
+                for (w in action.warnings) broadcastLog("WARN: $w")
+                applyLiveSettings(action.config)
+                activeIniConfig = action.config
+                configStatusLabel = "OK"
+                configErrorSummary = ""
+                broadcastLog("INI live-reloaded ($reason): keys=${action.changedKeys.joinToString()}")
+                broadcastCurrentStatus()
+            }
+            is ConfigReloadController.Action.DeferUntilIdle -> {
+                for (w in action.warnings) broadcastLog("WARN: $w")
+                configStatusLabel = "PENDING_RELOAD"
+                configErrorSummary = ""
+                broadcastLog("INI reload deferred until call ends ($reason): keys=${action.changedKeys.joinToString()}")
+                broadcastCurrentStatus()
+            }
+            is ConfigReloadController.Action.ApplyInitial -> {
+                for (w in action.warnings) broadcastLog("WARN: $w")
+                stopped = false
+                fatalConfigError = false
+                ensureForegroundAndLocks(NotifState.WARN, "Connecting")
+                broadcastLog("Valid gateway.ini detected ($reason) — starting gateway")
+                launchIniApply(
+                    target = action.config,
+                    fingerprint = action.fingerprint,
+                    previous = null,
+                    forceAppOps = true
+                )
+            }
+            is ConfigReloadController.Action.ApplyRestart -> {
+                for (w in action.warnings) broadcastLog("WARN: $w")
+                stopped = false
+                fatalConfigError = false
+                broadcastLog("INI reload ($reason) restarting SIP runtime: keys=${action.changedKeys.joinToString()}")
+                launchIniApply(
+                    target = action.next,
+                    fingerprint = action.fingerprint,
+                    previous = action.previous,
+                    forceAppOps = false
+                )
+            }
+            else -> {}
+        }
+    }
+
+    private fun flushPendingConfigReload(): Boolean {
+        if (!SipGatewayRuntimeFactory.usesIniConfig) return false
+        if (sipRuntime?.isCallActive == true) return false
+        val mgr = configManager ?: return false
+        return when (val action = mgr.controller.onCallBecameIdle()) {
+            is ConfigReloadController.Action.ApplyRestart -> {
+                for (w in action.warnings) broadcastLog("WARN: $w")
+                broadcastLog("Applying deferred INI reload after call end: keys=${action.changedKeys.joinToString()}")
+                launchIniApply(
+                    target = action.next,
+                    fingerprint = action.fingerprint,
+                    previous = action.previous,
+                    forceAppOps = false
+                )
+                true
+            }
+            is ConfigReloadController.Action.ApplyInitial -> {
+                for (w in action.warnings) broadcastLog("WARN: $w")
+                launchIniApply(
+                    target = action.config,
+                    fingerprint = action.fingerprint,
+                    previous = null,
+                    forceAppOps = true
+                )
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun launchIniApply(
+        target: GatewayIniConfig,
+        fingerprint: String,
+        previous: GatewayIniConfig?,
+        forceAppOps: Boolean
+    ) {
+        applyLiveSettings(target)
+        cfgServer = target.sip.server
+        cfgPort = target.sip.port
+        cfgUser = target.sip.user
+        cfgPass = target.sip.pass
+        initializing.set(true)
+        initializingSince = System.currentTimeMillis()
+        val gen = initGeneration.incrementAndGet()
+        thread(name = "gateway-ini-apply") {
+            try {
+                if (forceAppOps) {
+                    forceAllowRecordAudio()
+                }
+                val ok = initSipClient(gen, iniConfig = target)
+                val stillCurrent = !stopped && gen == initGeneration.get()
+                if (!stillCurrent) return@thread
+                if (ok) {
+                    configManager?.controller?.onApplySucceeded(target, fingerprint)
+                    activeIniConfig = target
+                    configStatusLabel = "OK"
+                    configErrorSummary = ""
+                    broadcastLog("INI active: ${target.toRedactedSummary()}")
+                    broadcastCurrentStatus()
+                } else {
+                    val err = lastInitFailureMessage.ifBlank { "Local SIP runtime start failed" }
+                    val failAction = configManager?.controller?.onLocalApplyFailed(target, err)
+                    when (failAction) {
+                        is ConfigReloadController.Action.RollbackToPrevious -> {
+                            val prev = failAction.previous
+                            GatewayLog.e(TAG, "INI apply failed ($err) — rolling back to previous valid config")
+                            broadcastLog("ERROR: INI apply failed ($err) — rolling back to previous config")
+                            applyLiveSettings(prev)
+                            cfgServer = prev.sip.server
+                            cfgPort = prev.sip.port
+                            cfgUser = prev.sip.user
+                            cfgPass = prev.sip.pass
+                            val rbOk = initSipClient(gen, iniConfig = prev)
+                            activeIniConfig = prev
+                            configStatusLabel = "CONFIG_ERROR"
+                            configErrorSummary = "Rolled back after apply failure: $err"
+                            if (!rbOk) {
+                                GatewayLog.e(TAG, "Rollback restart also failed: $lastInitFailureMessage")
+                            }
+                            broadcastCurrentStatus()
+                        }
+                        is ConfigReloadController.Action.StartupApplyFailed -> {
+                            configStatusLabel = "WAITING_FOR_CONFIG"
+                            configErrorSummary = err
+                            fatalConfigError = true
+                            runCatching { updateNotification(NotifState.ERROR, "Config apply failed") }
+                            broadcastStatus("CONFIG_ERROR", err)
+                        }
+                        else -> {
+                            if (previous != null) {
+                                applyLiveSettings(previous)
+                                activeIniConfig = previous
+                            }
+                        }
+                    }
+                }
+            } finally {
+                initializing.set(false)
+            }
+        }
+    }
+
     private fun startGateway(intent: Intent?) {
+        if (SipGatewayRuntimeFactory.usesIniConfig) {
+            startGatewayFromIni(intent)
+            return
+        }
         // Guard: if the gateway is already running (SIP client exists and
         // we're not in stopped state), don't tear it down and restart.
         // This prevents redundant ACTION_START intents (e.g. from the
@@ -1215,13 +1563,14 @@ class GatewayService : Service() {
 
     /** Shared SIP init — called from both startGateway and reconnect threads. */
     @Synchronized
-    private fun initSipClient(gen: Int) {
+    private fun initSipClient(gen: Int, iniConfig: GatewayIniConfig? = activeIniConfig): Boolean {
         /** True while this thread is still the newest bring-up. */
         fun current() = !stopped && gen == initGeneration.get()
 
+        lastInitFailureMessage = ""
         if (!current()) {
             Log.w(TAG, "initSipClient: superseded before start (gen $gen)")
-            return
+            return false
         }
 
         // A previous client must be gone before another socket is bound to
@@ -1242,10 +1591,10 @@ class GatewayService : Service() {
         networkRecovery.reset(localIp)
         broadcastLog("Local IP: $localIp")
 
-        if (stopped) return
+        if (stopped) return false
         if (!current()) {
             Log.w(TAG, "initSipClient: superseded before runtime creation (gen $gen)")
-            return
+            return false
         }
 
         var createdRuntime: SipGatewayRuntime? = null
@@ -1338,8 +1687,12 @@ class GatewayService : Service() {
                 }
                 updateNotification(notifState, statusText)
                 broadcastStatus(state.name, info)
-                if (state == BridgeState.IDLE && networkRecovery.hasDeferredRecovery) {
-                    rescueHandler.post { flushDeferredNetworkRecovery() }
+                if (state == BridgeState.IDLE) {
+                    rescueHandler.post {
+                        if (!flushPendingConfigReload() && networkRecovery.hasDeferredRecovery) {
+                            flushDeferredNetworkRecovery()
+                        }
+                    }
                 }
             }
 
@@ -1366,7 +1719,8 @@ class GatewayService : Service() {
             activeNetwork = activeNetwork,
             orchestratorListener = orchListener,
             logCallback = { msg -> broadcastLog(msg) },
-            onConnectionLost = { reconnect() }
+            onConnectionLost = { reconnect() },
+            iniConfig = iniConfig
         )
         createdRuntime = runtime
 
@@ -1375,29 +1729,31 @@ class GatewayService : Service() {
         if (!current()) {
             Log.w(TAG, "initSipClient: superseded before start (gen $gen) — discarding")
             runtime.stop()
-            return
+            return false
         }
 
         try {
             runtime.start()
         } catch (e: Exception) {
             runtime.stop()
-            if (!current()) return
-            if (e is IllegalArgumentException) {
+            lastInitFailureMessage = e.message ?: e.javaClass.simpleName
+            if (!current()) return false
+            if (e is IllegalArgumentException && !SipGatewayRuntimeFactory.usesIniConfig) {
                 fatalConfigError = true
             }
-            Log.e(TAG, "Failed to start SIP client: ${e.message}", e)
+            GatewayLog.e(TAG, "Failed to start SIP client: ${e.message}", e)
             broadcastLog("ERROR: SIP start failed — ${e.message}")
             broadcastStatus("ERROR", "SIP start failed: ${e.message}")
-            return
+            return false
         }
         runtimeRef.set(runtime)
         if (!current()) {
             if (runtimeRef.compareAndSet(runtime, null)) runtime.stop()
-            return
+            return false
         }
         broadcastLog("[v${BuildConfig.VERSION_NAME}/${runtime.stackName}] SIP client started, registering with $cfgServer:$cfgPort")
         if (!runtime.isRegistered) broadcastStatus("STARTING", "Registering with $cfgServer")
+        return true
     }
 
     @Volatile private var stopped = false
@@ -1427,8 +1783,10 @@ class GatewayService : Service() {
     }
 
     override fun onDestroy() {
+        configManager?.stopWatching()
         unregisterNetworkCallback()
         stopGateway()
+        GatewayLog.close()
         super.onDestroy()
     }
 
@@ -1622,6 +1980,11 @@ class GatewayService : Service() {
             putExtra("in_duration", incomingDurationSec)
             putExtra("out_calls", outgoingCalls)
             putExtra("out_duration", outgoingDurationSec)
+            putExtra("config_state", configStatusLabel)
+            putExtra("config_error", configErrorSummary)
+            putExtra("config_path", configManager?.configPath ?: GatewayConfigManager.defaultConfigPath(this@GatewayService))
+            putExtra("logs_dir", GatewayLog.logsDirPath)
+            putExtra("stack_name", sipRuntime?.stackName ?: if (SipGatewayRuntimeFactory.usesIniConfig) "pjsip-2.18" else "legacy")
         }
         sendBroadcast(intent)
     }
@@ -1635,15 +1998,16 @@ class GatewayService : Service() {
         // Mirrored to logcat as well: everything the Logs screen shows is then
         // greppable over adb, which is how these get read when something has
         // already gone wrong and the app is not in front of anyone.
-        Log.i(TAG, "LOG: $msg")
-        val stamped = "${bufferTimeFormat.format(java.util.Date())}  $msg"
+        val safeMsg = com.callagent.gateway.logging.LogRedactor.redact(msg)
+        GatewayLog.i(TAG, safeMsg)
+        val stamped = "${bufferTimeFormat.format(java.util.Date())}  $safeMsg"
         synchronized(logBuffer) {
             logBuffer.add(stamped)
             if (logBuffer.size > LOG_BUFFER_SIZE) logBuffer.removeAt(0)
         }
         val intent = Intent(LOG_ACTION).apply {
             setPackage(packageName)
-            putExtra("msg", msg)
+            putExtra("msg", safeMsg)
         }
         sendBroadcast(intent)
     }
@@ -1835,6 +2199,8 @@ class GatewayService : Service() {
         const val STATUS_ACTION = "com.callagent.gateway.STATUS"
         const val LOG_ACTION = "com.callagent.gateway.LOG"
         const val ACTION_APPLY_CONFIG = "com.callagent.gateway.APPLY_CONFIG"
+        const val ACTION_RELOAD_CONFIG = "com.callagent.gateway.RELOAD_CONFIG"
+        const val EXTRA_BOOT_LAUNCH = "boot_launch"
         const val ACTION_SMS_FLUSH = "com.callagent.gateway.SMS_FLUSH"
         const val ACTION_SMS_SEND = "com.callagent.gateway.SMS_SEND"
         const val ACTION_SMS_REPORT = "com.callagent.gateway.SMS_REPORT"
@@ -1881,6 +2247,14 @@ class GatewayService : Service() {
             } catch (e: Exception) {
                 Log.w(TAG, "Could not wake gateway for SMS: ${e.message}")
             }
+        }
+
+        fun startFromConfig(context: Context, bootLaunch: Boolean = false) {
+            val intent = Intent(context, GatewayService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_BOOT_LAUNCH, bootLaunch)
+            }
+            context.startForegroundService(intent)
         }
 
         fun start(context: Context, server: String, port: Int, user: String, pass: String) {

@@ -11,6 +11,7 @@ import android.telephony.TelephonyManager
 import android.util.Log
 import com.callagent.gateway.RootShell
 import com.callagent.gateway.gsm.GsmCallManager
+import com.callagent.gateway.service.GatewayLog
 import com.callagent.gateway.pjsip.audio.AudioHalDrainParser
 import com.callagent.gateway.pjsip.audio.GsmAudioEngine
 import com.callagent.gateway.pjsip.audio.GsmAudioSession
@@ -63,12 +64,16 @@ class PjCallOrchestrator(
   private val context: Context,
   private val sipEngine: SipEngine,
   private val audioMode: Stage1AudioMode = Stage1AudioMode.GSM_BRIDGE,
+  private val dumpAudioProvider: (() -> Boolean)? = null,
+  private val ownNumberProvider: ((slot: Int?) -> String)? = null,
+  private val stage1SipOnlyProvider: (() -> Boolean)? = null,
   private val audioSessionFactory: (portRateHz: Int, generation: Int, streamStatProvider: () -> String?) -> GsmAudioSession = { rate, gen, statProvider ->
     GsmAudioEngine(
       context = context,
       pipe = PjSipAudioFramePipe(sampleRateHz = rate, generation = gen),
       profile = GsmCallManager.profile,
-      streamStatProvider = statProvider
+      streamStatProvider = statProvider,
+      dumpAudio = dumpAudioProvider?.invoke() ?: false
     )
   },
   private val ensureAppOps: () -> Unit = { GsmAudioEngine.ensureRecordAudioAppOps(context) },
@@ -311,16 +316,18 @@ class PjCallOrchestrator(
     }
 
     val gen = callGeneration.incrementAndGet()
+    GatewayLog.currentCallId = "sip-${invite.handle.callId}-g$gen"
     activeSipCall = invite.handle
     mediaReadiness.reset()
     rtpMonitor.reset()
     dtmfTracker.reset()
     sipEngine.sendRinging(invite.handle)
 
-    // Diagnostic option: if prefs `stage1_sip_only` is enabled, answer SIP directly
+    // Diagnostic option: if `stage1_sip_only` is enabled, answer SIP directly
     // without touching GSM (for pure SIP/tone/loopback verification).
-    val sipOnly = context.getSharedPreferences("gateway", Context.MODE_PRIVATE)
-      .getBoolean("stage1_sip_only", false)
+    val sipOnly = stage1SipOnlyProvider?.invoke()
+      ?: context.getSharedPreferences("gateway", Context.MODE_PRIVATE)
+        .getBoolean("stage1_sip_only", false)
     if (sipOnly) {
       emitLog("Stage 1 SIP-only mode: answering callId=${invite.handle.callId} (dst=$destination) directly")
       setState(BridgeState.SIP_RINGING, "Stage 1 SIP-only ($destination)")
@@ -997,6 +1004,7 @@ class PjCallOrchestrator(
 
   private fun startIncomingGsmCall(call: Call, number: String) {
     val gen = callGeneration.incrementAndGet()
+    GatewayLog.currentCallId = "gsm-g$gen"
     activeGsmCall = call
     sipRetryCount = 0
     currentIncomingCaller = GsmCallManager.callerOf(call).first
@@ -1141,14 +1149,16 @@ class PjCallOrchestrator(
 
     if (subscription != null) {
       val (subId, slot) = subscription
-      val configuredSlot = prefs.getString("own_number_slot_$slot", "")?.trim().orEmpty()
+      val configuredSlot = ownNumberProvider?.invoke(slot)?.trim()
+        ?: prefs.getString("own_number_slot_$slot", "")?.trim().orEmpty()
       if (configuredSlot.isNotEmpty()) {
         return toInternational(configuredSlot, subId)
       }
       simNumber(subId)?.let { return toInternational(it, subId) }
     }
 
-    val configured = prefs.getString("own_number", "")?.trim().orEmpty()
+    val configured = ownNumberProvider?.invoke(null)?.trim()
+      ?: prefs.getString("own_number", "")?.trim().orEmpty()
     if (configured.isNotEmpty()) return toInternational(configured)
 
     simNumber(SubscriptionManager.getDefaultSubscriptionId())?.let {
@@ -1293,6 +1303,7 @@ class PjCallOrchestrator(
 
     currentIncomingCaller = null
     sipRetryCount = 0
+    GatewayLog.currentCallId = null
     setState(BridgeState.IDLE, reason)
   }
 
@@ -1328,7 +1339,7 @@ class PjCallOrchestrator(
   }
 
   private fun emitLog(msg: String) {
-    Log.i(TAG, msg)
+    GatewayLog.i(TAG, msg)
     logListener?.invoke(msg)
   }
 

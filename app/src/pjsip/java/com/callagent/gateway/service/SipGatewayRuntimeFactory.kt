@@ -2,6 +2,7 @@ package com.callagent.gateway.service
 
 import android.content.Context
 import android.net.Network
+import com.callagent.gateway.config.GatewayIniConfig
 import com.callagent.gateway.pjsip.PjCallOrchestrator
 import com.callagent.gateway.pjsip.PjSipEngine
 import com.callagent.gateway.sip.engine.BridgeListener
@@ -11,13 +12,14 @@ import com.callagent.gateway.sip.engine.SipGatewayRuntime
 import com.callagent.gateway.sip.engine.Stage1AudioMode
 
 /**
- * Flavor `pjsip` runtime factory.
+ * Flavor `pjsip` runtime factory (Stage 4 INI-driven).
  *
  * Single-stack guarantee: this flavor NEVER imports or instantiates legacy
  * SipClient / SipCall / SipBuilder / RtpSession / StunClient.
  */
 object SipGatewayRuntimeFactory {
   const val supportsSipMessages = false
+  const val usesIniConfig = true
 
   fun create(
     service: GatewayService,
@@ -29,45 +31,76 @@ object SipGatewayRuntimeFactory {
     @Suppress("UNUSED_PARAMETER") activeNetwork: Network?,
     orchestratorListener: BridgeListener,
     logCallback: (String) -> Unit,
-    @Suppress("UNUSED_PARAMETER") onConnectionLost: () -> Unit
+    @Suppress("UNUSED_PARAMETER") onConnectionLost: () -> Unit,
+    iniConfig: GatewayIniConfig? = null
   ): SipGatewayRuntime {
-    val prefs = service.getSharedPreferences("gateway", Context.MODE_PRIVATE)
-    val audioMode = when (prefs.getString("stage1_audio_mode", "gsm")?.lowercase()) {
-      "silence" -> Stage1AudioMode.SILENCE
-      "loopback" -> Stage1AudioMode.LOOPBACK
-      "tone" -> Stage1AudioMode.TONE
-      else -> Stage1AudioMode.GSM_BRIDGE
+    val config: SipConfig
+    val audioMode: Stage1AudioMode
+    val gsmDialTimeoutMs: Long
+    val rtpInactivityTimeoutMs: Long
+    val ownNumberProvider: ((Int?) -> String)?
+    val stage1SipOnlyProvider: (() -> Boolean)?
+    val dumpAudioProvider: (() -> Boolean)?
+
+    if (iniConfig != null) {
+      config = iniConfig.toSipConfig(localIp = localIp)
+      audioMode = iniConfig.media.stage1AudioMode
+      gsmDialTimeoutMs = iniConfig.gsm.dialTimeoutSec * 1000L
+      rtpInactivityTimeoutMs = iniConfig.media.rtpInactivityTimeoutSec * 1000L
+      ownNumberProvider = { slot -> iniConfig.gsm.resolveOwnNumberForSlot(slot) }
+      stage1SipOnlyProvider = { iniConfig.media.stage1SipOnly }
+      dumpAudioProvider = { iniConfig.audio.dumpAudio }
+    } else {
+      val prefs = service.getSharedPreferences("gateway", Context.MODE_PRIVATE)
+      audioMode = when (prefs.getString("stage1_audio_mode", "gsm")?.lowercase()) {
+        "silence" -> Stage1AudioMode.SILENCE
+        "loopback" -> Stage1AudioMode.LOOPBACK
+        "tone" -> Stage1AudioMode.TONE
+        else -> Stage1AudioMode.GSM_BRIDGE
+      }
+      val tlsEnabled = prefs.getBoolean("sip_tls", false)
+      val srtpEnabled = tlsEnabled && prefs.getBoolean("srtp_enabled", false)
+      config = SipConfig(
+        server = server,
+        port = port,
+        username = username,
+        password = password,
+        localIp = localIp,
+        localPort = 5062,
+        rtpPortStart = 30000,
+        rtpPortRange = 10000,
+        registrationExpiresSec = 1800,
+        tlsEnabled = tlsEnabled,
+        srtpEnabled = srtpEnabled,
+        stunEnabled = prefs.getBoolean("use_stun", false),
+        smsForwardSip = prefs.getBoolean("sms_forward_sip", false),
+        stage1AudioMode = audioMode
+      )
+      gsmDialTimeoutMs = 45_000L
+      rtpInactivityTimeoutMs = 30_000L
+      ownNumberProvider = null
+      stage1SipOnlyProvider = null
+      dumpAudioProvider = { false }
     }
 
-    // Match MainActivity UI & legacy SipClient: SRTP checkbox is disabled when TLS is off,
-    // so a stale persisted srtp_enabled=true must only take effect while sip_tls=true.
-    // SipConfigValidator still rejects explicit tlsEnabled=true or srtpEnabled=true without fallback.
-    val tlsEnabled = prefs.getBoolean("sip_tls", false)
-    val srtpEnabled = tlsEnabled && prefs.getBoolean("srtp_enabled", false)
-
-    val config = SipConfig(
-      server = server,
-      port = port,
-      username = username,
-      password = password,
-      localIp = localIp,
-      localPort = 5062,
-      rtpPortStart = 30000,
-      rtpPortRange = 10000,
-      registrationExpiresSec = 1800,
-      tlsEnabled = tlsEnabled,
-      srtpEnabled = srtpEnabled,
-      stunEnabled = prefs.getBoolean("use_stun", false),
-      smsForwardSip = prefs.getBoolean("sms_forward_sip", false),
-      stage1AudioMode = audioMode
-    )
-
     val engine = PjSipEngine()
-    val orchestrator = PjCallOrchestrator(service, engine, audioMode = audioMode)
+    val orchestrator = PjCallOrchestrator(
+      context = service,
+      sipEngine = engine,
+      audioMode = audioMode,
+      dumpAudioProvider = dumpAudioProvider,
+      ownNumberProvider = ownNumberProvider,
+      stage1SipOnlyProvider = stage1SipOnlyProvider,
+      gsmDialTimeoutMs = gsmDialTimeoutMs,
+      rtpInactivityTimeoutMs = rtpInactivityTimeoutMs
+    )
     orchestrator.listener = orchestratorListener
     orchestrator.logListener = { msg -> logCallback("SIP: $msg") }
 
-    logCallback("Stack: PJSIP 2.18 (localIp=$localIp, audioMode=$audioMode)")
+    logCallback(
+      "Stack: PJSIP 2.18 (localIp=${localIp.ifEmpty { "auto" }}, localPort=${config.localPort}, " +
+        "audioMode=$audioMode, rtpTimeout=${rtpInactivityTimeoutMs / 1000}s)"
+    )
 
     return object : SipGatewayRuntime {
       override val stackName: String = "pjsip-2.18"

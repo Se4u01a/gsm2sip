@@ -566,6 +566,24 @@ data class DeviceProfile(
             }
         }
 
+        /** Resolve a configured profile key (or "auto" for hardware auto-detection). */
+        fun forName(key: String): DeviceProfile = when (key.trim().lowercase()) {
+            "auto", "" -> detect()
+            "sm6150" -> sm6150()
+            "msm8930" -> msm8930()
+            "exynos9820" -> exynos9820()
+            "gs201" -> tensorGs201()
+            "mt6753" -> mt6753()
+            "generic_qualcomm" -> genericQualcomm()
+            "generic_exynos" -> genericExynos()
+            "generic" -> generic()
+            else -> detect()
+        }.also {
+            if (key.trim().lowercase() !in setOf("auto", "")) {
+                Log.i(TAG, "Profile override '$key' -> ${it.name}")
+            }
+        }
+
         // ── Known device profiles ──
 
         /** Samsung Galaxy S4 Mini (MSM8930 / WCD9304 codec) */

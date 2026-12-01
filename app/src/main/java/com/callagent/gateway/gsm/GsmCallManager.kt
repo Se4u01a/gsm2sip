@@ -45,8 +45,25 @@ object GsmCallManager {
     private const val TAG = "GsmCallManager"
 
 
-    /** Active device profile — initialized on first use. */
-    val profile: DeviceProfile by lazy { DeviceProfile.detect() }
+    @Volatile private var cachedProfile: DeviceProfile? = null
+    @Volatile private var activeProfileKey: String = "auto"
+
+    /** Active device profile — initialized on first use (or via [setProfileOverride]). */
+    val profile: DeviceProfile
+        get() = cachedProfile ?: synchronized(this) {
+            cachedProfile ?: DeviceProfile.forName(activeProfileKey).also { cachedProfile = it }
+        }
+
+    /** Override audio device profile from INI `[audio].profile` ("auto" restores auto-detect). */
+    fun setProfileOverride(key: String) {
+        val normalized = key.trim().lowercase().ifEmpty { "auto" }
+        synchronized(this) {
+            if (normalized != activeProfileKey || cachedProfile == null) {
+                activeProfileKey = normalized
+                cachedProfile = DeviceProfile.forName(normalized)
+            }
+        }
+    }
 
     // Current active GSM call
     @Volatile var activeCall: Call? = null; private set
