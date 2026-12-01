@@ -320,3 +320,7 @@
   - Docker Linux `ctest --test-dir native/build-linux --output-on-failure` — PASS (`3/3` за `1.68 s`);
   - Docker `./gradlew testPjsipDebugUnitTest --rerun testLegacyDebugUnitTest --rerun assemblePjsipDebug assembleLegacyDebug --no-daemon --warning-mode=summary` — PASS (`159/159` pjsip + `91/91` legacy, 0 failures/errors/skipped, 0 новых предупреждений);
   - `app-pjsip-debug.apk`: `android:extractNativeLibs=false`, `zipalign -c 4` OK, `lib/arm64-v8a/{libpjsua2.so,libc++_shared.so}`, `0` legacy SIP/RTP классов в DEX; legacy SIP/RTP, `magisk/` и `linux/` не изменены.
+
+## R4 — Ревью шлюза после очистки legacy
+
+Статус `DONE`. Проверены пути конфигурации, доставки, вызовов и диагностики на `3520a3b`. [Отчёт R4](CODE_REVIEW_R4.md) содержит восемь открытых замечаний, места в коде, критерии исправления и результаты проверок.

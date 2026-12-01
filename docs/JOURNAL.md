@@ -374,3 +374,7 @@
 - Docker `./gradlew testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `3m`, `155/155` в 26 тест-классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 новых предупреждений).
 - Верификация `app-pjsip-debug.apk` (`13M`) и `app-pjsip-release.apk` (`12M`) в Docker: `android:extractNativeLibs=false`, `zipalign -c 4` OK, `lib/arm64-v8a/{libpjsua2.so,libc++_shared.so}`, `dexdump` подтвердил `0` legacy SIP/RTP/STUN/codec классов.
 - Физическое устройство Poco X3 NFC и FreeSWITCH в этой задаче не использовались; итоговая полевая приёмка `5.2` остаётся открытой (`TODO`).
+
+## 2026-12-01 — R4, ревью после этапа 5.1
+
+На `3520a3b` выявлено восемь открытых замечаний. Две пробы на Kotlin-классах шлюза подтвердили несовместимость вывода Python-конвертера с валидатором и устаревшую ошибку при восстановлении рабочего INI. Windows gate прошёл, Linux CTest 3/3, Kotlin/Robolectric 155/155. Критерии исправления и границы полевой проверки приведены в [отчёте R4](CODE_REVIEW_R4.md).

@@ -1,15 +1,16 @@
 # Status — gsm2sip (2026-12-01)
 
 ## Быстрое восстановление контекста (Handover)
-- **Последняя завершённая задача:** `5.1` (`DONE`, 2026-12-01) — выполнен кодовый объём Этапа 5 (ТЗ §4.5): перед удалением `linux/` перенесены полезные утилиты и тесты (`tools/ini-from-android-xml.py` + `tools/test_ini_from_android_xml.py`, `TransliterateTest.kt`, тест `DtmfTest.endWithoutBeginPlaysAsPulse`), удалены каталог `linux/`, flavor `legacy` (`app/src/legacy/`, `app/src/testLegacy/`) и заменённый legacy SIP/SDP/RTP/SRTP/STUN/G.722/GUI код, очищены `Dtmf.kt`, `GatewayService.kt`, `BootReceiver.kt`, `app/build.gradle.kts` и `build.sh`, добавлен Stage 5 инвариант в `tools/check_invariants.py`.
-- **Текущая фаза / веха:** вся кодовая часть миграции на **PJSIP 2.18** (`1.1`..`1.3`, `R1`, `2.1`..`2.4`, `3.1`..`3.3`, `R2`, `4.1`, `R3`/`R3.1`, **`5.1`**) завершена (`DONE`). Единственный открытый пункт — **`5.2`** (`TODO`): итоговая полевая приёмка на физическом Xiaomi Poco X3 NFC (`surya`, LineageOS Android 15) + FreeSWITCH 1.10.12 (100 звонков, 30-минутный разговор, 72 ч стабильности, 10 перезагрузок, восстановление сети ≤ 6 мин, замер задержки).
+- **Последнее ревью** — [R4 на `3520a3b`](CODE_REVIEW_R4.md), 3 замечания P1, 4 P2 и 1 P3. Автотесты прошли. Два дефекта отдельно воспроизведены на JVM. Проверка на телефоне ожидается.
+- **Последний этап реализации:** `5.1` (`DONE`, 2026-12-01) — выполнен кодовый объём Этапа 5 (ТЗ §4.5): перед удалением `linux/` перенесены полезные утилиты и тесты (`tools/ini-from-android-xml.py` + `tools/test_ini_from_android_xml.py`, `TransliterateTest.kt`, тест `DtmfTest.endWithoutBeginPlaysAsPulse`), удалены каталог `linux/`, flavor `legacy` (`app/src/legacy/`, `app/src/testLegacy/`) и заменённый legacy SIP/SDP/RTP/SRTP/STUN/G.722/GUI код, очищены `Dtmf.kt`, `GatewayService.kt`, `BootReceiver.kt`, `app/build.gradle.kts` и `build.sh`, добавлен Stage 5 инвариант в `tools/check_invariants.py`.
+- **Текущая фаза** — этапы реализации 1–5.1 завершены. Открыты замечания R4 и итоговая полевая приёмка 5.2 на Poco X3 NFC с FreeSWITCH.
 - **Ветка Git:** `pjsip-migration` (база: `pulpoff/gsm2sip` @ `535c4a6`, локальная, без push)
 - **Единая команда проверки (локально на Windows):** `.\tools\Dev.ps1 check`
 - **Команды полной сборки (Docker `gsm2sip-pjsip-builder:latest` / Linux-сервер):**
   1. `./native/build-pjsip.sh --target=linux-test`
   2. `./native/build-pjsip.sh --target=android`
   3. `./gradlew testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary`
-- **Открытые проблемы:** открытых дефектов кода нет; все полевые проверки Этапов 3–5 и сценариев R3 на физическом Poco X3 NFC (`surya`) + FreeSWITCH 1.10.12 ожидают прогона на устройстве (`5.2`).
+- **Открытые проблемы** — восемь замечаний R4. В первую очередь требуют исправления перенос INI, доставка через adb и обработка отказа воспроизведения во время звонка.
 
 ## Реализовано и покрыто автотестами (фактически запущено и пройдено в `5.1`)
 - **Инварианты и гигиена (`python tools/check_invariants.py` / `.\tools\Dev.ps1 check`):** PASS (`102` управляемых файла; UTF-8 без BOM, строгие LF/CRLF, чистота ASCII в `.ps1`, чистота доменных пакетов `sip.engine` + `config` + `logging` без `android.*`/`org.pjsip.*`, изоляция `org.pjsip.*` в `app/src/pjsip/`, Stage 5 инвариант отсутствия `linux/`, `app/src/legacy/`, `app/src/testLegacy/`, всех удалённых legacy SIP/RTP/STUN/codec файлов и заглушки `callagent.pro` в `GatewayService.kt`, закрепление PJPROJECT `2.18` @ `bd4a7189`, валидация структуры `docs/gateway.ini.example`).
