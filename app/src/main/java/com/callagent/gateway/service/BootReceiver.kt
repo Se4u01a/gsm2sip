@@ -33,39 +33,19 @@ class BootReceiver : BroadcastReceiver() {
       // here gives extra lead time on cold boot before any call arrives.
       earlyPermissionSetup(context)
 
-      if (SipGatewayRuntimeFactory.usesIniConfig) {
-        val cfgMgr = GatewayConfigManager(context)
-        cfgMgr.ensureMigratedOnce()
-        if (cfgMgr.configFile.isFile) {
-          val parsed = runCatching {
-            GatewayIniValidator.parseAndValidate(cfgMgr.configFile.readText(Charsets.UTF_8))
-          }.getOrNull()
-          if (parsed is GatewayIniValidator.Result.Valid && !parsed.config.sip.autoconnect) {
-            GatewayLog.i(TAG, "autoconnect=false in gateway.ini, skipping boot start")
-            return
-          }
+      val cfgMgr = GatewayConfigManager(context)
+      cfgMgr.ensureMigratedOnce()
+      if (cfgMgr.configFile.isFile) {
+        val parsed = runCatching {
+          GatewayIniValidator.parseAndValidate(cfgMgr.configFile.readText(Charsets.UTF_8))
+        }.getOrNull()
+        if (parsed is GatewayIniValidator.Result.Valid && !parsed.config.sip.autoconnect) {
+          GatewayLog.i(TAG, "autoconnect=false in gateway.ini, skipping boot start")
+          return
         }
-        GatewayLog.i(TAG, "Launching headless service Activity via root for INI-managed gateway")
-        startViaActivityForIni(context)
-        return
       }
-
-      val prefs = context.getSharedPreferences("gateway", Context.MODE_PRIVATE)
-      if (!prefs.getBoolean("autoconnect", true)) {
-        Log.i(TAG, "Autoconnect disabled, skipping")
-        return
-      }
-      val server = prefs.getString("server", "") ?: ""
-      val user = prefs.getString("user", "") ?: ""
-
-      if (server.isNotEmpty() && user.isNotEmpty()) {
-        Log.i(TAG, "Config found, starting gateway")
-        val port = prefs.getInt("port", 5060)
-        val pass = prefs.getString("pass", "") ?: ""
-        startViaActivity(context, server, port, user, pass)
-      } else {
-        Log.i(TAG, "No config, skipping auto-start")
-      }
+      GatewayLog.i(TAG, "Launching headless service Activity via root for INI-managed gateway")
+      startViaActivityForIni(context)
     }
   }
 
@@ -89,35 +69,6 @@ class BootReceiver : BroadcastReceiver() {
     }, "boot-launch").start()
   }
 
-  /**
-   * Bring the UI up first, and let it start the gateway service.
-   *
-   * Android 12+ withholds PROCESS_CAPABILITY_FOREGROUND_MICROPHONE from a
-   * foreground service that was started while the app was in the background
-   * — which is exactly what a BOOT_COMPLETED receiver is.  Starting the
-   * Activity first means GatewayService is created while the app is TOP,
-   * which grants the capability for the service's lifetime.
-   */
-  private fun startViaActivity(
-    context: Context, server: String, port: Int, user: String, pass: String
-  ) {
-    Thread({
-      val launched = try {
-        RootShell.exec(
-          "am start -n ${context.packageName}/.MainActivity", timeoutMs = 10_000
-        ) == 0
-      } catch (e: Exception) {
-        Log.w(TAG, "Root activity launch failed: ${e.message}")
-        false
-      }
-      if (launched) {
-        Log.i(TAG, "MainActivity launched via root — it will start the service")
-      } else {
-        Log.w(TAG, "Could not launch UI; starting service directly (capture will be silenced)")
-        GatewayService.start(context, server, port, user, pass)
-      }
-    }, "boot-launch").start()
-  }
 
   /**
    * Grant RECORD_AUDIO as early as possible on boot.  Uses a background

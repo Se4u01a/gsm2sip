@@ -13,9 +13,8 @@ interface BridgeListener {
 /**
  * Facade separating GatewayService from the concrete SIP stack compiled into the APK.
  *
- * Exactly one implementation of SipGatewayRuntimeFactory is compiled into each APK flavor:
- *  - flavor `pjsip`  -> app/src/pjsip/.../SipGatewayRuntimeFactory.kt (PjSipEngine + PjCallOrchestrator)
- *  - flavor `legacy` -> app/src/legacy/.../SipGatewayRuntimeFactory.kt (existing untouched SipClient + CallOrchestrator)
+ * Single-stack PJSIP 2.18 implementation compiled via `app/src/pjsip/.../SipGatewayRuntimeFactory.kt`
+ * (`PjSipEngine` + `PjCallOrchestrator`). Legacy SIP/RTP stack was removed in Stage 5.
  */
 interface SipGatewayRuntime {
   val stackName: String

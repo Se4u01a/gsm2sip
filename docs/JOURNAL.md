@@ -350,3 +350,27 @@
   - `testLegacyDebugUnitTest`: **91/91** (`ConfigReloadControllerTest=8`, `LogRedactorAndFileWriterTest=4`, и все прежние наборы).
 - Верификация `app/build/outputs/apk/pjsip/debug/app-pjsip-debug.apk` (`13M`) в Docker: `android:extractNativeLibs=false`, `zipalign -c 4` OK, `lib/arm64-v8a/{libpjsua2.so,libc++_shared.so}`, `dexdump` подтвердил `0` legacy SIP/RTP классов.
 - Устройство Poco X3 NFC и FreeSWITCH в этой задаче не использовались; полевые проверки R3 и Этапов 3–4 остаются открытыми.
+
+## 2026-12-01 — 5.1: перенос полезного из `linux/`, удаление `linux/` и legacy SIP/RTP/GUI-кода
+
+### Контекст
+Выполнен кодовый объём Этапа 5 (ТЗ §4.5): полная очистка репозитория до единственного SIP/RTP-стека **PJSIP 2.18** с сохранением `magisk/`, GSM, SMS, `RootPcm`, `RootPcmCapture`, `CaptureSource`, `DeviceProfile`, `RootShell` и `CallLogStore`. Полевые приёмочные испытания на физическом Poco X3 NFC (100 звонков, 30 мин, 72 ч, 10 перезагрузок, восстановление ≤ 6 мин) выделены в отдельный пункт `5.2` (`TODO`).
+
+### Перенесено из `linux/` до удаления
+- `tools/ini-from-android-xml.py` + `tools/test_ini_from_android_xml.py` (3 Python unit-теста): оффлайн-конвертер `shared_prefs/gateway.xml` → канонический 8-секционный `gateway.ini` (права `0600` на POSIX, без вывода паролей в stdout, отбрасывание `codec`/`call_monitor`/заглушек `callagent.pro` и `+49123123123123`, поддержка `own_number_slot_0..3`, защита `--force`).
+- `app/src/test/java/com/callagent/gateway/sms/TransliterateTest.kt` (3 JVM-теста по мотивам `linux/tests/test_main.c:test_sms_ascii`).
+- `DtmfTest.endWithoutBeginPlaysAsPulse` (перенесено из `linux/tests/test_main.c:444-448`).
+
+### Удалено и упрощено
+- Удалены: каталог `linux/`, flavor `legacy` (`app/src/legacy/`, `app/src/testLegacy/`) и 11 заменённых legacy-файлов (`SipAuth.kt`, `SipCall.kt`, `SipClient.kt`, `SipMessage.kt`, `SipTransport.kt`, `bridge/CallOrchestrator.kt`, `RtpSession.kt`, `RtpPacket.kt`, `Srtp.kt`, `G722Codec.kt`, `StunClient.kt`).
+- `Dtmf.kt` и `DtmfTest.kt`: оставлены только `DtmfSink` и `DtmfRelay` (6 тестов), удалены legacy `TelephoneEvent`, `Rfc4733`, `DtmfDetector`, `SipInfoDtmf`.
+- `GatewayService.kt` и `BootReceiver.kt`: удалены мёртвые legacy `SharedPreferences`-ветки (включая заглушку `"callagent.pro"`, `applyConfigChange()`, `EXTRA_SERVER`/`PORT`/`USER`/`PASS` и `GatewayService.start(...)`); `onSmsSendRequest` читает `activeIniConfig?.sms?.translitAscii`; `ensureForegroundAndLocks()` вызывает `cancelStaleNotification()`.
+- `app/build.gradle.kts` и `build.sh`: оставлен единственный flavor `pjsip` (убран `legacy` и временный блок `KotlinCompile.exclude(...)`).
+- `tools/check_invariants.py` и `tools/Dev.ps1`: добавлен инвариант `check_stage5_cleanup` (отсутствие удалённых путей, `legacy` flavor и `"callagent.pro"` в `GatewayService.kt`) и запуск Python-тестов `tools/test_*.py` в `.\tools\Dev.ps1 check`.
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`INVARIANTS OK (102 files checked)`, Python `unittest` `3/3`, Windows host CTest `2/2`).
+- Docker `ctest --test-dir native/build-linux --output-on-failure && bash -n build.sh && bash -n tools/push-config.sh` — PASS (`3/3` за `1.63 s`, синтаксис shell OK).
+- Docker `./gradlew testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `3m`, `155/155` в 26 тест-классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 новых предупреждений).
+- Верификация `app-pjsip-debug.apk` (`13M`) и `app-pjsip-release.apk` (`12M`) в Docker: `android:extractNativeLibs=false`, `zipalign -c 4` OK, `lib/arm64-v8a/{libpjsua2.so,libc++_shared.so}`, `dexdump` подтвердил `0` legacy SIP/RTP/STUN/codec классов.
+- Физическое устройство Poco X3 NFC и FreeSWITCH в этой задаче не использовались; итоговая полевая приёмка `5.2` остаётся открытой (`TODO`).

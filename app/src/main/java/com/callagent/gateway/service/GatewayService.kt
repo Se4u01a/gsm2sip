@@ -4,7 +4,6 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.graphics.drawable.Icon
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -26,7 +25,6 @@ import com.callagent.gateway.sms.SmsSender
 import com.callagent.gateway.sms.SmsStore
 import android.util.Log
 import com.callagent.gateway.BuildConfig
-import com.callagent.gateway.GatewayApp
 import com.callagent.gateway.MainActivity
 import com.callagent.gateway.R
 import com.callagent.gateway.RootShell
@@ -387,12 +385,10 @@ class GatewayService : Service() {
         createNotificationChannel()
         registerNetworkCallback()
         RootShell.init()
-        if (SipGatewayRuntimeFactory.usesIniConfig) {
-            val mgr = GatewayConfigManager(this)
-            configManager = mgr
-            mgr.ensureMigratedOnce()
-            mgr.startWatching { handleIniReloadEvent(reason = "file-observer") }
-        }
+        val mgr = GatewayConfigManager(this)
+        configManager = mgr
+        mgr.ensureMigratedOnce()
+        mgr.startWatching { handleIniReloadEvent(reason = "file-observer") }
         thread(name = "notif-setup") {
             applyNotificationVisibility()
             silenceDefaultSmsApp()
@@ -518,20 +514,8 @@ class GatewayService : Service() {
                     reconnect()
                 }
             }
-            ACTION_APPLY_CONFIG -> {
-                if (SipGatewayRuntimeFactory.usesIniConfig) {
-                    handleIniReloadEvent(reason = "apply-intent")
-                } else {
-                    applyConfigChange()
-                }
-            }
-            ACTION_RELOAD_CONFIG -> {
-                if (SipGatewayRuntimeFactory.usesIniConfig) {
-                    handleIniReloadEvent(reason = "reload-intent")
-                } else {
-                    applyConfigChange()
-                }
-            }
+            ACTION_APPLY_CONFIG -> handleIniReloadEvent(reason = "apply-intent")
+            ACTION_RELOAD_CONFIG -> handleIniReloadEvent(reason = "reload-intent")
             ACTION_SMS_SEND -> {
                 startForeground(activeNotificationId(), buildNotification(notifState))
                 dispatchOutbox()
@@ -576,54 +560,6 @@ class GatewayService : Service() {
             else -> startGateway(intent)
         }
         return START_STICKY
-    }
-
-    /**
-     * Re-read the saved configuration and rebuild the SIP client with it.
-     *
-     * ACTION_RECONNECT deliberately only asks the *existing* client to
-     * register again, which is right for the status pill but wrong for a
-     * settings save: server, port, credentials and the STUN choice are all
-     * read once at bring-up, so editing them and pressing SAVE changed
-     * nothing until the next restart.
-     */
-    private fun applyConfigChange() {
-        val prefs = getSharedPreferences("gateway", MODE_PRIVATE)
-        // Battery protection is independent of SIP validity, so refresh it
-        // before checking whether the SIP fields are complete.
-        // Re-post first, so toggling the status bar setting takes effect now
-        // rather than at the next restart -- the channel is chosen when the
-        // notification is built.  Done before the validity check below, since
-        // the setting is independent of whether SIP is configured.
-        // Remove before re-posting.  A notification's channel is fixed when it
-        // is first posted: re-posting the same id on a different channel is
-        // silently ignored, so toggling the status bar setting appeared to do
-        // nothing until the service happened to restart.  Measured both ways
-        // -- quiet to normal and back -- and neither moved without this.
-        runCatching {
-            startForeground(activeNotificationId(), buildNotification(notifState))
-            cancelStaleNotification()
-        }.onFailure { Log.w(TAG, "Could not re-post notification: ${it.message}") }
-        thread(name = "notif-visibility") {
-            applyNotificationVisibility()
-            silenceDefaultSmsApp()
-        }
-        cfgServer = prefs.getString("server", "") ?: ""
-        cfgPort = prefs.getInt("port", 5060)
-        cfgUser = prefs.getString("user", "") ?: ""
-        cfgPass = prefs.getString("pass", "") ?: ""
-        if (cfgServer.isEmpty() || cfgUser.isEmpty()) {
-            broadcastLog("ERROR: Missing server or username")
-            broadcastStatus("ERROR", "Missing SIP configuration")
-            return
-        }
-        broadcastLog("Config changed — rebuilding SIP client")
-        // A save is an explicit instruction, so it outranks a bring-up that
-        // is already in flight; the generation counter makes discarding that
-        // one safe.
-        stopped = false
-        initializing.set(false)
-        reconnect()
     }
 
     // ── Received SMS → SIP ──────────────────────────────
@@ -761,8 +697,7 @@ class GatewayService : Service() {
         // Hebrew or Arabic message that would have arrived intact into a row
         // of '?', so it is sent through unchanged even with the setting on.
         val rawText = msg.text
-        val foldToAscii = getSharedPreferences("gateway", MODE_PRIVATE)
-            .getBoolean("translit_ascii", false)
+        val foldToAscii = activeIniConfig?.sms?.translitAscii ?: false
         val folded =
             if (foldToAscii) com.callagent.gateway.sms.Transliterate.toAsciiOrNull(rawText) else null
         val text = folded ?: rawText
@@ -1127,7 +1062,7 @@ class GatewayService : Service() {
     private fun broadcastCurrentStatus() {
         val stateName = sipRuntime?.bridgeStateName ?: BridgeState.IDLE.name
         val registered = sipRuntime?.isRegistered == true
-        if (SipGatewayRuntimeFactory.usesIniConfig && sipRuntime == null &&
+        if (sipRuntime == null &&
             (configStatusLabel == "WAITING_FOR_CONFIG" || configStatusLabel == "CONFIG_ERROR")
         ) {
             broadcastStatus("CONFIG_ERROR", configErrorSummary.ifBlank { "Waiting for valid gateway.ini" })
@@ -1167,6 +1102,7 @@ class GatewayService : Service() {
                 buildNotification(state, statusText)
             )
         }
+        cancelStaleNotification()
         if (wakeLock == null || wifiLock == null) {
             acquireLocks()
         }
@@ -1285,7 +1221,6 @@ class GatewayService : Service() {
     }
 
     private fun handleIniReloadEvent(reason: String) {
-        if (!SipGatewayRuntimeFactory.usesIniConfig) return
         val mgr = configManager ?: return
         val callActive = sipRuntime?.isCallActive == true
         when (val action = mgr.evaluateDiskConfig(callActive)) {
@@ -1361,7 +1296,6 @@ class GatewayService : Service() {
     }
 
     private fun flushPendingConfigReload(): Boolean {
-        if (!SipGatewayRuntimeFactory.usesIniConfig) return false
         if (sipRuntime?.isCallActive == true) return false
         val mgr = configManager ?: return false
         return when (val action = mgr.controller.onCallBecameIdle()) {
@@ -1546,117 +1480,7 @@ class GatewayService : Service() {
     }
 
     private fun startGateway(intent: Intent?) {
-        if (SipGatewayRuntimeFactory.usesIniConfig) {
-            startGatewayFromIni(intent)
-            return
-        }
-        // Guard: if the gateway is already running (SIP client exists and
-        // we're not in stopped state), don't tear it down and restart.
-        // This prevents redundant ACTION_START intents (e.g. from the
-        // Activity opening, START_STICKY restart, or BootReceiver) from
-        // killing an active SIP registration or call bridge.
-        //
-        // `initializing` covers the window before sipClient is assigned:
-        // initSipClient() runs on the gateway-init thread, so two intents
-        // arriving back to back (START_STICKY redelivery with a null intent
-        // + the Activity's autoStartGateway) would both see a null sipClient
-        // and each bring up their own client — two sockets on :5060 and two
-        // REGISTERs.
-        if (!stopped && (sipRuntime != null || initializing.get())) {
-            Log.i(TAG, "startGateway: already running, skipping restart")
-            // Broadcast current state so the Activity picks up the live status
-            val stateName = sipRuntime?.bridgeStateName ?: BridgeState.IDLE.name
-            val registered = sipRuntime?.isRegistered == true
-            val info = if (stateName == BridgeState.IDLE.name) {
-                if (registered) "SIP registered" else "Connected"
-            } else {
-                stateName
-            }
-            broadcastStatus(stateName, info)
-            return
-        }
-
-        // Previous runtime (if any) is stopped off the main thread inside initSipClient().
-        stopped = false
-        fatalConfigError = false
-
-        // Load call stats from persistent store so counters survive restarts
-        onlineSince = 0L
-        val totals = CallLogStore.getTotals(this)
-        incomingCalls = totals.inCalls
-        incomingDurationSec = totals.inDurationSec
-        outgoingCalls = totals.outCalls
-        outgoingDurationSec = totals.outDurationSec
-        currentCallStart = 0L
-        currentAttemptStart = 0L
-
-        val prefs = getSharedPreferences("gateway", MODE_PRIVATE)
-        val server = intent?.getStringExtra(EXTRA_SERVER) ?: prefs.getString("server", "callagent.pro") ?: ""
-        val port = intent?.getIntExtra(EXTRA_PORT, 5060) ?: prefs.getInt("port", 5060)
-        val username = intent?.getStringExtra(EXTRA_USER) ?: prefs.getString("user", "") ?: ""
-        val password = intent?.getStringExtra(EXTRA_PASS) ?: prefs.getString("pass", "") ?: ""
-
-        if (server.isEmpty() || username.isEmpty()) {
-            Log.e(TAG, "Missing SIP configuration")
-            broadcastLog("ERROR: Missing server or username")
-            broadcastStatus("ERROR", "Missing SIP configuration")
-            stopSelf()
-            return
-        }
-
-        // Save for restart
-        prefs.edit()
-            .putString("server", server)
-            .putInt("port", port)
-            .putString("user", username)
-            .putString("pass", password)
-            .apply()
-
-        // Legacy codec preference is applied inside legacy SipGatewayRuntimeFactory;
-        // PJSIP flavor fixes MVP codecs (PCMA, PCMU, G722) in PjSipEngine.
-
-        // The agent's level into the GSM uplink, as a step away from what the
-        // device profile asks for.  Read here so a change applies on save
-        // rather than waiting for the next call.
-        com.callagent.gateway.gsm.GsmCallManager.agentVolumeStep =
-            prefs.getInt("agent_vol_step", 0)
-
-        cfgServer = server
-        cfgPort = port
-        cfgUser = username
-        cfgPass = password
-
-        notifStatusText = "Connecting"
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                activeNotificationId(),
-                buildNotification(NotifState.WARN, "Connecting"),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            )
-        } else {
-            startForeground(
-                activeNotificationId(),
-                buildNotification(NotifState.WARN, "Connecting")
-            )
-        }
-        acquireLocks()
-        initializing.set(true)
-        initializingSince = System.currentTimeMillis()
-
-        // Run network I/O off the main thread (Android blocks sockets on main thread)
-        val gen = initGeneration.incrementAndGet()
-        thread(name = "gateway-init") {
-            try {
-                // Force-allow RECORD_AUDIO BEFORE SIP registration.
-                // Magisk su takes 4+ seconds on first invocation (root server
-                // startup).  Must complete before any calls can arrive.
-                forceAllowRecordAudio()
-                initSipClient(gen)
-            } finally {
-                initializing.set(false)
-            }
-        }
+        startGatewayFromIni(intent)
     }
 
     /** Shared SIP init — called from both startGateway and reconnect threads. */
@@ -1836,9 +1660,6 @@ class GatewayService : Service() {
             runtime.stop()
             lastInitFailureMessage = e.message ?: e.javaClass.simpleName
             if (!current()) return false
-            if (e is IllegalArgumentException && !SipGatewayRuntimeFactory.usesIniConfig) {
-                fatalConfigError = true
-            }
             GatewayLog.e(TAG, "Failed to start SIP client: ${e.message}", e)
             broadcastLog("ERROR: SIP start failed — ${e.message}")
             broadcastStatus("ERROR", "SIP start failed: ${e.message}")
@@ -1884,9 +1705,7 @@ class GatewayService : Service() {
     override fun onDestroy() {
         configManager?.stopWatching()
         iniApplyExecutor.shutdownNow()
-        if (SipGatewayRuntimeFactory.usesIniConfig) {
-            GsmCallManager.configuredSimNumbers = null
-        }
+        GsmCallManager.configuredSimNumbers = null
         unregisterNetworkCallback()
         stopGateway()
         GatewayLog.close()
@@ -2087,7 +1906,7 @@ class GatewayService : Service() {
             putExtra("config_error", configErrorSummary)
             putExtra("config_path", configManager?.configPath ?: GatewayConfigManager.defaultConfigPath(this@GatewayService))
             putExtra("logs_dir", GatewayLog.logsDirPath)
-            putExtra("stack_name", sipRuntime?.stackName ?: if (SipGatewayRuntimeFactory.usesIniConfig) "pjsip-2.18" else "legacy")
+            putExtra("stack_name", sipRuntime?.stackName ?: "pjsip-2.18")
         }
         sendBroadcast(intent)
     }
@@ -2294,10 +2113,6 @@ class GatewayService : Service() {
         const val EXTRA_MONITOR_ON = "monitor_on"
         const val ACTION_MUTE_AGENT = "com.callagent.gateway.MUTE_AGENT"
         const val EXTRA_MUTE_ON = "mute_on"
-        const val EXTRA_SERVER = "server"
-        const val EXTRA_PORT = "port"
-        const val EXTRA_USER = "user"
-        const val EXTRA_PASS = "pass"
         const val EXTRA_NUMBER = "number"
         const val STATUS_ACTION = "com.callagent.gateway.STATUS"
         const val LOG_ACTION = "com.callagent.gateway.LOG"
@@ -2356,17 +2171,6 @@ class GatewayService : Service() {
             val intent = Intent(context, GatewayService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_BOOT_LAUNCH, bootLaunch)
-            }
-            context.startForegroundService(intent)
-        }
-
-        fun start(context: Context, server: String, port: Int, user: String, pass: String) {
-            val intent = Intent(context, GatewayService::class.java).apply {
-                action = ACTION_START
-                putExtra(EXTRA_SERVER, server)
-                putExtra(EXTRA_PORT, port)
-                putExtra(EXTRA_USER, user)
-                putExtra(EXTRA_PASS, pass)
             }
             context.startForegroundService(intent)
         }

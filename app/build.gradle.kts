@@ -16,9 +16,7 @@ android {
         versionName = "1.4.18"
     }
 
-    // Single-stack compile-time separation:
-    //   - `pjsip`  : PJSIP 2.18 (arm64-v8a) via app/src/pjsip/
-    //   - `legacy` : untouched custom SIP/RTP stack via app/src/legacy/ (for rollback until Stage 5)
+    // Single SIP stack: PJSIP 2.18 (arm64-v8a) via app/src/pjsip/ (legacy stack removed in Stage 5).
     flavorDimensions += "sipStack"
     productFlavors {
         create("pjsip") {
@@ -27,10 +25,6 @@ android {
             ndk {
                 abiFilters += "arm64-v8a"
             }
-        }
-        create("legacy") {
-            dimension = "sipStack"
-            buildConfigField("String", "SIP_STACK", "\"legacy\"")
         }
     }
 
@@ -77,21 +71,6 @@ android {
 
     kotlinOptions {
         jvmTarget = "1.8"
-    }
-}
-
-// Keep the rollback sources at their original paths until Stage 5. The common
-// service now depends only on the runtime contract provided by each flavor.
-tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
-    if (name.startsWith("compilePjsip")) {
-        exclude(
-            "**/gateway/sip/*.kt",
-            "**/gateway/bridge/CallOrchestrator.kt",
-            "**/gateway/rtp/RtpSession.kt",
-            "**/gateway/rtp/Srtp.kt",
-            "**/gateway/rtp/G722Codec.kt",
-            "**/gateway/net/StunClient.kt"
-        )
     }
 }
 

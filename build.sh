@@ -7,7 +7,7 @@
 #
 # Usage:
 #   ./build.sh                 # Build PJSIP debug APK + Magisk module
-#   ./build.sh release legacy  # Build legacy release APK + Magisk module
+#   ./build.sh release         # Build PJSIP release APK + Magisk module
 #
 set -e
 
@@ -263,8 +263,8 @@ echo ""
 
 BUILD_TYPE="${1:-debug}"
 FLAVOR="${2:-pjsip}"
-if [[ $# -gt 2 || ! "$BUILD_TYPE" =~ ^(debug|release)$ || ! "$FLAVOR" =~ ^(pjsip|legacy)$ ]]; then
-    echo "Usage: $0 [debug|release] [pjsip|legacy]" >&2
+if [[ $# -gt 2 || ! "$BUILD_TYPE" =~ ^(debug|release)$ || "$FLAVOR" != "pjsip" ]]; then
+    echo "Usage: $0 [debug|release] [pjsip]" >&2
     exit 2
 fi
 check_java
@@ -284,8 +284,8 @@ echo "Deploy to device:"
 echo "  1. adb push gateway-magisk.zip /sdcard/"
 echo "     Install via Magisk Manager -> Modules, then reboot"
 echo "     (APK is included in the module as a priv-app)"
-echo "  2. After reboot: open app, grant permissions, set as default phone app"
-echo "  3. Enter SIP credentials, tap START"
+echo "  2. Push gateway.ini: ./tools/push-config.sh ./my-gateway.ini"
+echo "  3. After reboot: gateway auto-starts headless and restores Default Dialer via root"
 echo ""
 echo "NOTE: Do NOT also 'adb install' — the Magisk module installs the APK"
 echo "      as a privileged system app with CAPTURE_AUDIO_OUTPUT permission."

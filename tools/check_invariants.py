@@ -20,6 +20,8 @@ MANAGED_FILES = [
     "tools/check_invariants.py",
     "tools/Dev.ps1",
     "tools/push-config.sh",
+    "tools/ini-from-android-xml.py",
+    "tools/test_ini_from_android_xml.py",
     "build.sh",
     "setup.sh",
     "gradlew",
@@ -33,7 +35,10 @@ MANAGED_FILES = [
     "app/src/test/java/com/callagent/gateway/service/DefaultDialerHelperTest.kt",
     "app/src/main/java/com/callagent/gateway/gsm/GsmCallManager.kt",
     "app/src/test/java/com/callagent/gateway/gsm/MixerCommandSerializerTest.kt",
+    "app/src/main/java/com/callagent/gateway/rtp/Dtmf.kt",
+    "app/src/test/java/com/callagent/gateway/rtp/DtmfTest.kt",
     "app/src/main/java/com/callagent/gateway/sms/SmsReceiver.kt",
+    "app/src/test/java/com/callagent/gateway/sms/TransliterateTest.kt",
 ]
 
 MANAGED_DIRS = [
@@ -47,9 +52,7 @@ MANAGED_DIRS = [
     "app/src/test/java/com/callagent/gateway/config",
     "app/src/test/java/com/callagent/gateway/logging",
     "app/src/pjsip",
-    "app/src/legacy",
     "app/src/testPjsip",
-    "app/src/testLegacy",
 ]
 
 NATIVE_TOP_FILES = [
@@ -72,6 +75,23 @@ TEXT_NAMES = {
 
 EXPECTED_PJSIP_TAG = "2.18"
 EXPECTED_PJSIP_COMMIT = "bd4a7189d83d94237b6f42f3b8274664dbe6ff94"
+
+STAGE5_REMOVED_PATHS = (
+    "linux",
+    "app/src/legacy",
+    "app/src/testLegacy",
+    "app/src/main/java/com/callagent/gateway/sip/SipAuth.kt",
+    "app/src/main/java/com/callagent/gateway/sip/SipCall.kt",
+    "app/src/main/java/com/callagent/gateway/sip/SipClient.kt",
+    "app/src/main/java/com/callagent/gateway/sip/SipMessage.kt",
+    "app/src/main/java/com/callagent/gateway/sip/SipTransport.kt",
+    "app/src/main/java/com/callagent/gateway/bridge/CallOrchestrator.kt",
+    "app/src/main/java/com/callagent/gateway/rtp/RtpSession.kt",
+    "app/src/main/java/com/callagent/gateway/rtp/RtpPacket.kt",
+    "app/src/main/java/com/callagent/gateway/rtp/Srtp.kt",
+    "app/src/main/java/com/callagent/gateway/rtp/G722Codec.kt",
+    "app/src/main/java/com/callagent/gateway/net/StunClient.kt",
+)
 
 
 def collect_managed_files() -> list[pathlib.Path]:
@@ -136,7 +156,7 @@ def check_file_hygiene(errors: list[str]) -> int:
 
 def check_architecture_boundaries(errors: list[str]) -> None:
     # 1. No org.pjsip.* imports outside app/src/pjsip/ and app/src/testPjsip/
-    for base in ("app/src/main", "app/src/legacy", "app/src/test", "app/src/testLegacy"):
+    for base in ("app/src/main", "app/src/test"):
         d = ROOT / base
         if not d.is_dir():
             continue
@@ -187,6 +207,28 @@ def check_architecture_boundaries(errors: list[str]) -> None:
                 errors.append(
                     f"[DOMAIN] Pure domain file must not import org.pjsip.*: {rel}"
                 )
+
+
+def check_stage5_cleanup(errors: list[str]) -> None:
+    for rel in STAGE5_REMOVED_PATHS:
+        if (ROOT / rel).exists():
+            errors.append(f"[STAGE5] Removed legacy path must not exist: {rel}")
+
+    converter = ROOT / "tools/ini-from-android-xml.py"
+    if not converter.is_file():
+        errors.append("[STAGE5] Missing transferred converter: tools/ini-from-android-xml.py")
+
+    svc = ROOT / "app/src/main/java/com/callagent/gateway/service/GatewayService.kt"
+    if svc.is_file():
+        text = svc.read_text(encoding="utf-8")
+        if "callagent.pro" in text:
+            errors.append("[STAGE5] GatewayService.kt must not contain placeholder 'callagent.pro'")
+
+    gradle = ROOT / "app/build.gradle.kts"
+    if gradle.is_file():
+        text = gradle.read_text(encoding="utf-8")
+        if 'create("legacy")' in text:
+            errors.append('[STAGE5] app/build.gradle.kts must not declare legacy flavor')
 
 
 def check_native_contracts(errors: list[str]) -> None:
@@ -277,6 +319,7 @@ def main() -> int:
 
     checked_count = check_file_hygiene(errors)
     check_architecture_boundaries(errors)
+    check_stage5_cleanup(errors)
     check_native_contracts(errors)
     check_config_template(errors)
     check_docs_sanity(errors)

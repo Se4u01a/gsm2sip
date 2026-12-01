@@ -9,19 +9,19 @@
 ## 0. Карта проекта и быстрый старт
 
 - **Проект:** `gsm2sip` (внутренний Android GSM↔SIP шлюз `com.callagent.gateway`, миграция SIP/RTP-стека на PJSIP 2.18 для Xiaomi Poco X3 NFC / LineageOS Android 15 + FreeSWITCH 1.10.12)
-- **Единый pre-commit gate:** `.\tools\Dev.ps1 check` (авто-инварианты + сборка и прогон нативных C++ unit-тестов с `-Wall -Wextra -Werror`)
-- **Быстрые unit-тесты:** `.\tools\Dev.ps1 test-native` (C++ SPSC `FrameQueue` и `SipFilterPolicy` через CMake/Ninja/g++), `./gradlew testPjsipDebugUnitTest` (Kotlin JVM unit-тесты в Linux/Docker/сборочном сервере)
+- **Единый pre-commit gate:** `.\tools\Dev.ps1 check` (авто-инварианты + Python-тесты утилит + сборка и прогон нативных C++ unit-тестов с `-Wall -Wextra -Werror`)
+- **Быстрые unit-тесты:** `.\tools\Dev.ps1 test-native` (C++ SPSC `FrameQueue` и `SipFilterPolicy`), `.\tools\Dev.ps1 test-tools` (Python `tools/test_*.py`), `./gradlew testPjsipDebugUnitTest` (Kotlin JVM/Robolectric unit-тесты в Linux/Docker/сборочном сервере)
 - **Сборка / деплой / логи:**
   - Linux/Docker (PJSIP 2.18 host tests): `./native/build-pjsip.sh --target=linux-test`
   - Linux/Docker (PJSIP 2.18 Android `arm64-v8a` + SWIG): `./native/build-pjsip.sh --target=android`
-  - Android APK + Magisk (pjsip flavor): `./gradlew assemblePjsipDebug` / `./build.sh`
+  - Android APK + Magisk (единый стек PJSIP 2.18): `./gradlew assemblePjsipDebug assemblePjsipRelease` / `./build.sh`
+  - Конвертация/доставка INI-конфига: `python3 tools/ini-from-android-xml.py` и `./tools/push-config.sh`
   - Docker-образ сборочной среды: `.\tools\Dev.ps1 docker-image`
-  - Логи на телефоне: `adb logcat -s GatewayService CallOrchestrator PjSipEngine GsmCallManager`
+  - Логи на телефоне: `adb logcat -s GatewayService PjCallOrchestrator PjSipEngine GsmCallManager`
 - **Защищённые / read-only зоны:**
-  - Legacy SIP/RTP стек (`app/src/main/java/com/callagent/gateway/sip/SipClient.kt`, `SipCall.kt`, `SipMessage.kt`, `SipAuth.kt`, `SipTransport.kt`, `rtp/RtpSession.kt`, `rtp/Srtp.kt`) — **не исправляется и не удаляется до приёмки Этапа 5** (правило ТЗ от 29.11.2026)
   - `magisk/` — состав и скрипты Magisk-модуля не меняются без отдельного согласования
-  - `linux/` — не модифицируется, удаляется на Этапе 5 после переноса полезного
   - Загружаемые исходники `native/.deps/pjproject` (PJSIP 2.18, коммит `bd4a7189d83d94237b6f42f3b8274664dbe6ff94`) — никаких ручных правок в дереве
+  - Legacy SIP/RTP/GUI и каталог `linux/` удалены на Этапе `5.1` (контролируется инвариантом `check_stage5_cleanup` в `tools/check_invariants.py`)
 - **Ключевые инварианты:** `python tools/check_invariants.py` и `.githooks/pre-commit` (`git config core.hooksPath .githooks`)
 - **Правило Git:** ветка `pjsip-migration` поверх `535c4a6`; **ничего не пушится** (изменения остаются локальными и передаются патчами)
 

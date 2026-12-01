@@ -1,7 +1,7 @@
 # Pure ASCII Windows PowerShell 5.1 dev CLI for gsm2sip.
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("check", "invariants", "test-native", "docker-image", "docker-pjsip-test", "docker-android-build")]
+    [ValidateSet("check", "invariants", "test-tools", "test-native", "docker-image", "docker-pjsip-test", "docker-android-build")]
     [string]$Task = "check"
 )
 
@@ -19,13 +19,22 @@ function Invoke-Invariants {
     }
 }
 
+function Invoke-ToolTests {
+    Write-Host "=== [2] Running Python tool unit tests ==="
+    $toolsDir = Join-Path -Path $RepoRoot -ChildPath "tools"
+    python -m unittest discover -s $toolsDir -p "test_*.py" -v
+    if ($LASTEXITCODE -ne 0) {
+        throw "Python tool unit tests failed (exit code $LASTEXITCODE)"
+    }
+}
+
 function Invoke-NativeTests {
     $cmakeFile = Join-Path -Path $RepoRoot -ChildPath "native\CMakeLists.txt"
     if (-not (Test-Path -LiteralPath $cmakeFile)) {
-        Write-Host "=== [2] Native C++ host tests: not yet present (skipped) ==="
+        Write-Host "=== [3] Native C++ host tests: not yet present (skipped) ==="
         return
     }
-    Write-Host "=== [2] Building and running native C++ host tests ==="
+    Write-Host "=== [3] Building and running native C++ host tests ==="
     $srcDir = Join-Path -Path $RepoRoot -ChildPath "native"
     $buildDir = Join-Path -Path $RepoRoot -ChildPath "native\build-host"
     cmake -S $srcDir -B $buildDir -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
@@ -81,11 +90,15 @@ switch ($Task) {
     "invariants" {
         Invoke-Invariants
     }
+    "test-tools" {
+        Invoke-ToolTests
+    }
     "test-native" {
         Invoke-NativeTests
     }
     "check" {
         Invoke-Invariants
+        Invoke-ToolTests
         Invoke-NativeTests
         Write-Host "=== ALL CHECKS PASSED ==="
     }

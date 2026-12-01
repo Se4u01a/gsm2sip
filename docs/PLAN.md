@@ -265,11 +265,31 @@
 
 ---
 
-## Этап 5 — Очистка legacy-кода и итоговая приёмка (`planned`)
+## Этап 5 — Очистка legacy-кода и итоговая приёмка
 
-### 5.1. Удаление `linux/` и заменённого SIP/RTP-кода, итоговая приёмка на Poco X3 NFC (100 звонков, 30 мин, 72 ч, 10 перезагрузок)
-- **Статус:** `TODO`
-- **Зависимости:** приёмка Этапа 4
+### 5.1. Перенос полезного из `linux/`, удаление `linux/` и заменённого legacy SIP/RTP/GUI-кода (ТЗ §4.5)
+- **Статус:** `DONE`
+- **Зависимости:** `4.1`, `R3.1`
+- **Цель:** выполнить полную очистку кодовой базы до единственного стека **PJSIP 2.18** без затрагивания `magisk/`, GSM, SMS, `RootPcm`, `RootPcmCapture`, `CaptureSource`, `DeviceProfile`, `RootShell`, `CallLogStore`:
+  1. До удаления `linux/` перенести полезные утилиты и тесты: оффлайн-конвертер `tools/ini-from-android-xml.py` + `tools/test_ini_from_android_xml.py` (из `linux/tools/ini-from-android-xml.py`, адаптированный под каноническую 8-секционную схему Android `gateway.ini` и правила безопасности), тесты ASCII-транслитерации `TransliterateTest.kt` (3 теста из `linux/tests/test_main.c`) и тест `DtmfTest.endWithoutBeginPlaysAsPulse`.
+  2. Удалить каталог `linux/`, Gradle flavor `legacy` (`app/src/legacy/`, `app/src/testLegacy/`) и все заменённые файлы legacy SIP/SDP/RTP/SRTP/STUN/G.722/GUI (`SipAuth.kt`, `SipCall.kt`, `SipClient.kt`, `SipMessage.kt`, `SipTransport.kt`, `bridge/CallOrchestrator.kt`, `RtpSession.kt`, `RtpPacket.kt`, `Srtp.kt`, `G722Codec.kt`, `StunClient.kt`).
+  3. Очистить смешанный `Dtmf.kt` (оставить только `DtmfSink` и `DtmfRelay`, удалить `TelephoneEvent`, `Rfc4733`, `DtmfDetector`, `SipInfoDtmf`) и `DtmfTest.kt` (6 тестов `DtmfRelay`), убрать мёртвые legacy-ветки и заглушку `"callagent.pro"` из `GatewayService.kt` и `BootReceiver.kt`, упростить `app/build.gradle.kts`, `build.sh`, `SipGatewayRuntime.kt`.
+  4. Добавить Stage 5 инвариант (`check_stage5_cleanup`) в `tools/check_invariants.py` и включить Python unit-тесты (`tools/test_*.py`) в `.\tools\Dev.ps1 check`.
+- **Критерии приёмки (выполнено):**
+  - `.\tools\Dev.ps1 check` — PASS (`102` управляемых файла, `3/3` Python-теста `test_ini_from_android_xml.py`, `2/2` Windows host CTest);
+  - Docker Linux `ctest --test-dir native/build-linux --output-on-failure` — PASS (`3/3` за `1.63 s`) + `bash -n build.sh` + `bash -n tools/push-config.sh`;
+  - Docker `./gradlew testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`155/155` в 26 тест-классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 новых предупреждений);
+  - верификация `app-pjsip-debug.apk` (`13M`) и `app-pjsip-release.apk` (`12M`): `android:extractNativeLibs=false`, `zipalign -c 4` OK, `lib/arm64-v8a/{libpjsua2.so,libc++_shared.so}`, `0` legacy SIP/RTP/STUN/codec классов в DEX; `magisk/` и `native/.deps/pjproject` не изменены.
+
+### 5.2. Итоговая полевая приёмка на Xiaomi Poco X3 NFC + FreeSWITCH 1.10.12 (ТЗ §5.2)
+- **Статус:** `TODO` (ручные полевые испытания на физическом устройстве заказчика)
+- **Зависимости:** `5.1`
+- **Критерии приёмки:**
+  - `FIELD-5.1`: 100 последовательных вызовов подряд (GSM → SIP и SIP → GSM, PCMA/PCMU/G.722) без крашей, залипаний и утечек;
+  - `FIELD-5.2`: непрерывный 30-минутный разговор без деградации звука и роста задержки;
+  - `FIELD-5.3`: 72 часа непрерывной работы с контролем RSS/FD/потоков и соблюдением бюджета файловых логов;
+  - `FIELD-5.4`: 10 последовательных перезагрузок (`adb reboot`) без касания экрана с автовосстановлением регистрации, Default Dialer и звука;
+  - `FIELD-5.5`: восстановление сети/регистрации ≤ 6 минут и медианная задержка SIP → GSM не хуже эталона Этапа 0 (совместно с закрытием открытых полевых сценариев `FIELD-3.x`, `FIELD-4.x`, R3).
 
 ---
 

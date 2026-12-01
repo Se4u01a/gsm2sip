@@ -11,6 +11,10 @@ local.properties
 build/
 app/build/
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
 # Native PJSIP build & generated artifacts (reproduced by native/build-pjsip.sh)
 native/.deps/
 native/build/
