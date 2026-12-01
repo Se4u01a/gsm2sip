@@ -399,3 +399,18 @@
 - Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `57s`, `165/165` в 27 классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 предупреждений компилятора).
 - Верификация `app-pjsip-debug.apk` (`13M`) и `app-pjsip-release.apk` (`12M`) в Docker: `android:extractNativeLibs=false`, `zipalign -c 4` OK, `lib/arm64-v8a/{libpjsua2.so,libc++_shared.so}`, `dexdump` подтвердил `0` legacy SIP/RTP/STUN/codec классов.
 - Физическое устройство Poco X3 NFC (включая реальный нерутованный `adbd` + Magisk для `push-config.sh`, живые логи `sip_trace`/`audio_diag` и итоговую приёмку `5.2`) в этой задаче не использовались; полевые проверки остаются открытыми (`TODO`).
+
+## 2026-12-01 — Выпуск локального pre-release `v1.5.0-rc.1` (`versionCode = 458`)
+
+### Состав и параметры релиза
+- Поднята версия приложения в `app/build.gradle.kts`: `versionCode = 458`, `versionName = "1.5.0-rc.1"` (защищённый `magisk/module.prop` не изменялся).
+- Собраны локальные release-артефакты (без `git push`):
+  - `gateway.apk` (`12M`, копия `app/build/outputs/apk/pjsip/release/app-pjsip-release.apk`): SHA-256 `4b6db40a7f0db6def2669519419bfc92edfacefe05ebb74ec342f1361e951378`
+  - `gateway-magisk.zip` (`8.9M`, Magisk-модуль с `system/priv-app/Gateway/Gateway.apk`): SHA-256 `2d07484ffbf6a61a7db39c3e3be18e233ebe9b84a3ed2be2e1d886063b2adbbf`
+- Создан локальный аннотированный Git-тег `v1.5.0-rc.1` на ветке `pjsip-migration`.
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`INVARIANTS OK (104 files checked)`, Python `unittest` `5/5`, Windows host CTest `2/2`).
+- Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `1m 56s`, `165/165` в 27 классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped).
+- Верификация `gateway.apk` и `gateway-magisk.zip` (Docker): `versionCode='458'`, `versionName='1.5.0-rc.1'`, `sdkVersion=26`, `targetSdkVersion=34`, `debuggable=false`, `extractNativeLibs=false`, `zipalign -c 4` OK, `apksigner verify` (APK Signature Scheme v2) OK, `lib/arm64-v8a/{libpjsua2.so,libc++_shared.so}`, `dexdump` `0` legacy-классов, `unzip -tq gateway-magisk.zip` OK, SHA-256 встроенного `Gateway.apk` совпадает с `gateway.apk`.
+- Полевая приёмка `5.2` на физическом Poco X3 NFC + FreeSWITCH 1.10.12 остаётся `TODO` и должна выполняться на данном `v1.5.0-rc.1` перед выпуском финального `v1.5.0`.

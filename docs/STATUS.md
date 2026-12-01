@@ -1,6 +1,7 @@
 # Status — gsm2sip (2026-12-01)
 
 ## Быстрое восстановление контекста (Handover)
+- **Текущий релиз-кандидат:** локальный pre-release **`v1.5.0-rc.1`** (`versionCode = 458`, `app/build.gradle.kts`; `magisk/module.prop` не изменялся; собраны локальные release-артефакты `gateway.apk` и `gateway-magisk.zip`, без `git push`).
 - **Последний этап реализации:** `R4.1` (`DONE`, 2026-12-01) — устранены все 8 подтверждённых замечаний ревью [R4](CODE_REVIEW_R4.md) (`R4-01`..`R4-08`: 3 × P1, 4 × P2, 1 × P3) в конвертере XML→INI, доставке `push-config.sh` + правах `100755`, обработке терминального отказа GSM-аудио и отказа подключения медиа PJMEDIA, трассировке SIP (`consoleLevel = 4`), восстановлении статуса `ConfigReloadController` на `NoChange` и live-телеметрии `audio.audio_diag`, с постоянными регрессионными автотестами (+2 Python, +10 Kotlin/Robolectric) и новым инвариантом `check_scripts_and_git_modes`.
 - **Предыдущий этап:** `5.1` (`DONE`, 2026-12-01) — кодовая очистка до единственного стека **PJSIP 2.18** (удалены `linux/`, flavor `legacy` и заменённый legacy SIP/SDP/RTP/SRTP/STUN/G.722/GUI код).
 - **Текущая фаза:** все этапы реализации `1`–`5.1` и ревью-циклы `R2`, `R3.1`, `R4.1` завершены и покрыты автотестами. Открыта только итоговая полевая приёмка **`5.2`** на физическом Poco X3 NFC + FreeSWITCH 1.10.12.
@@ -25,7 +26,8 @@
   - Прирост в `R4.1` (`155 -> 165`, `+10` тестов и `+1` класс `GatewayLogSipTraceTest`): сквозной прогон реального `tools/ini-from-android-xml.py` через `GatewayIniValidator` (`R4-01`), терминальный отказ `GSM-Play` и разрыв обоих плеч + безопасность позднего callback старой сессии (`R4-03`), разрыв обоих плеч при `onCallMediaConnectFailed` до моста и во время активного звонка (`R4-04`), проверка `PJSIP_CONSOLE_LEVEL == 4` + классификатора SIP RX/TX + Robolectric-проверка `GatewayLog.sipTrace` в `logcat` и `files/logs/gateway.log` (`R4-05`), восстановление `lastError == null` и статуса `OK`/`PENDING_RELOAD`/`AUTOCONNECT_OFF` на `NoChange` (`R4-06`), live-переключение `audio.audio_diag` с сохранением обязательной строки `AUDIO:` (`R4-08`).
 - **Сборка и верификация APK (`assemblePjsipDebug`, `assemblePjsipRelease`):** PASS для обоих артефактов:
   - `app/build/outputs/apk/pjsip/debug/app-pjsip-debug.apk` (`13M`): `android:extractNativeLibs=false`, `zipalign -c 4` OK, `lib/arm64-v8a/{libpjsua2.so,libc++_shared.so}`, `dexdump` подтверждает `0` legacy SIP/RTP/STUN/codec классов;
-  - `app/build/outputs/apk/pjsip/release/app-pjsip-release.apk` (`12M`): `android:extractNativeLibs=false`, `zipalign -c 4` OK, `lib/arm64-v8a/{libpjsua2.so,libc++_shared.so}`, `dexdump` подтверждает `0` legacy SIP/RTP/STUN/codec классов.
+  - `app/build/outputs/apk/pjsip/release/app-pjsip-release.apk` / `gateway.apk` (`12M`, `versionCode=458`, `versionName=1.5.0-rc.1`): `debuggable=false`, `android:extractNativeLibs=false`, `zipalign -c 4` OK, `apksigner verify` (v2) OK, `lib/arm64-v8a/{libpjsua2.so,libc++_shared.so}`, `dexdump` подтверждает `0` legacy SIP/RTP/STUN/codec классов; SHA-256 `4b6db40a7f0db6def2669519419bfc92edfacefe05ebb74ec342f1361e951378`;
+  - `gateway-magisk.zip` (`8.9M`): `unzip -t` OK, встроенный `system/priv-app/Gateway/Gateway.apk` побитно совпадает с `gateway.apk`; SHA-256 `2d07484ffbf6a61a7db39c3e3be18e233ebe9b84a3ed2be2e1d886063b2adbbf`.
 - **Матрица соответствия RFC:** синхронизирована с кодом и PJSIP 2.18 в `docs/RFC_MATRIX.md`.
 
 ## Подтверждено в реальной / ручной проверке

@@ -12,8 +12,8 @@ android {
         applicationId = "com.callagent.gateway"
         minSdk = 26
         targetSdk = 34
-        versionCode = 457
-        versionName = "1.4.18"
+        versionCode = 458
+        versionName = "1.5.0-rc.1"
     }
 
     // Single SIP stack: PJSIP 2.18 (arm64-v8a) via app/src/pjsip/ (legacy stack removed in Stage 5).

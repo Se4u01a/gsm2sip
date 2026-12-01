@@ -12,7 +12,7 @@ Bridges Android phone to any SIP server as GSM Gateway
 |--------|-----------------|----------|
 | <img src="screen1.png" width="300"> | <img src="screen2.png" width="300"> | <img src="screen3.png" width="300"> |
 
-## PJSIP 2.18 Migration (Code Stages 1–5.1 Complete — Single PJSIP Stack, INI Config & Headless Mode)
+## PJSIP 2.18 Migration (`v1.5.0-rc.1` Pre-Release — Single PJSIP Stack, INI Config & Headless Mode)
 
 All eight post-cleanup [R4 review findings](docs/CODE_REVIEW_R4.md) (`R4-01`..`R4-08`) have been resolved in `R4.1` with permanent regression tests and executable-script invariants.
 
