@@ -24,6 +24,7 @@ MANAGED_FILES = [
     "setup.sh",
     "gradlew",
     "app/build.gradle.kts",
+    "app/src/main/java/com/callagent/gateway/RootShell.kt",
     "app/src/main/java/com/callagent/gateway/service/GatewayService.kt",
     "app/src/main/java/com/callagent/gateway/service/GatewayLog.kt",
     "app/src/main/java/com/callagent/gateway/service/GatewayConfigManager.kt",

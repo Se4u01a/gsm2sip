@@ -19,8 +19,9 @@ import java.security.MessageDigest
  *  - Owns `File(context.filesDir, "config/gateway.ini")` (`0700` dir, `0600` file).
  *  - Performs one-time migration from legacy `SharedPreferences("gateway")` (preserving
  *    SMS queues and call history untouched, dropping `codec`, `call_monitor` and placeholders).
- *  - Watches the config *directory* via [FileObserver] (`CLOSE_WRITE | MOVED_TO | CREATE | DELETE | ATTRIB`)
- *    so both in-place edits and atomic temp-file `mv` replacements trigger a debounced reload.
+ *  - Watches the config *directory* via [FileObserver] (`CLOSE_WRITE | MOVED_TO | MOVED_FROM | CREATE | DELETE | ATTRIB`)
+ *    so both in-place edits and atomic temp-file `mv` replacements trigger a debounced reload,
+ *    while ignoring directory-level `ATTRIB` events and never mutating directory permissions during reads.
  *  - Delegates all reload / deferral / rollback decisions to pure [ConfigReloadController].
  */
 class GatewayConfigManager(
@@ -40,6 +41,7 @@ class GatewayConfigManager(
   val lastError: String? get() = controller.lastError
 
   private var observer: FileObserver? = null
+  private var onChangedCallback: (() -> Unit)? = null
   private var pendingDebounce: Runnable? = null
 
   /**
@@ -47,7 +49,7 @@ class GatewayConfigManager(
    * from legacy `SharedPreferences("gateway")` if `gateway.ini` does not exist yet.
    */
   fun ensureMigratedOnce(): SharedPrefsMigrator.Outcome {
-    ensureConfigDir()
+    ensureConfigDir(applyPermissions = true)
     if (configFile.exists() || migrationMarkerFile.exists()) {
       return SharedPrefsMigrator.Outcome.NothingToMigrate
     }
@@ -71,9 +73,10 @@ class GatewayConfigManager(
 
   /**
    * Reads `gateway.ini` from disk and runs [ConfigReloadController.onConfigContent].
+   * Strictly read-only: never modifies directory/file permissions or metadata so
+   * reading the file cannot emit self-triggering inotify `IN_ATTRIB` events.
    */
   fun evaluateDiskConfig(callActive: Boolean): ConfigReloadController.Action {
-    ensureConfigDir()
     if (!configFile.isFile) {
       return controller.onMissingOrUnreadable("Config file not found: $configPath")
     }
@@ -90,7 +93,7 @@ class GatewayConfigManager(
    * Writes INI text atomically into `files/config/gateway.ini` with `0600` owner-only mode.
    */
   fun writeIniAtomically(iniText: String) {
-    ensureConfigDir()
+    ensureConfigDir(applyPermissions = false)
     val tmp = File(configDir, "$CONFIG_FILE_NAME.tmp")
     FileOutputStream(tmp).use { fos ->
       fos.write(iniText.toByteArray(Charsets.UTF_8))
@@ -109,37 +112,21 @@ class GatewayConfigManager(
    * Starts watching `files/config/` for changes to `gateway.ini` (including atomic `mv`).
    */
   fun startWatching(onChanged: () -> Unit) {
-    ensureConfigDir()
     stopWatching()
-    val mask = FileObserver.CLOSE_WRITE or
-      FileObserver.MOVED_TO or
-      FileObserver.CREATE or
-      FileObserver.DELETE or
-      FileObserver.ATTRIB
-
-    val scheduleReload = { path: String? ->
-      if (path == null || path == CONFIG_FILE_NAME) {
-        pendingDebounce?.let { handler.removeCallbacks(it) }
-        val task = Runnable {
-          pendingDebounce = null
-          onChanged()
-        }
-        pendingDebounce = task
-        handler.postDelayed(task, debounceMs)
-      }
-    }
+    ensureConfigDir(applyPermissions = true)
+    onChangedCallback = onChanged
 
     val obs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      object : FileObserver(configDir, mask) {
+      object : FileObserver(configDir, WATCH_MASK) {
         override fun onEvent(event: Int, path: String?) {
-          scheduleReload(path)
+          handleObserverEvent(event, path)
         }
       }
     } else {
       @Suppress("DEPRECATION")
-      object : FileObserver(configDir.absolutePath, mask) {
+      object : FileObserver(configDir.absolutePath, WATCH_MASK) {
         override fun onEvent(event: Int, path: String?) {
-          scheduleReload(path)
+          handleObserverEvent(event, path)
         }
       }
     }
@@ -151,6 +138,7 @@ class GatewayConfigManager(
   fun stopWatching() {
     pendingDebounce?.let { handler.removeCallbacks(it) }
     pendingDebounce = null
+    onChangedCallback = null
     try {
       observer?.stopWatching()
     } catch (_: Exception) {
@@ -158,11 +146,23 @@ class GatewayConfigManager(
     observer = null
   }
 
-  private fun ensureConfigDir() {
-    if (!configDir.exists()) {
-      configDir.mkdirs()
+  internal fun handleObserverEvent(event: Int, path: String?) {
+    if (!shouldHandleObserverEvent(event, path)) return
+    val callback = onChangedCallback ?: return
+    pendingDebounce?.let { handler.removeCallbacks(it) }
+    val task = Runnable {
+      pendingDebounce = null
+      callback()
     }
-    applyOwnerOnlyPermissions(configDir, isDirectory = true)
+    pendingDebounce = task
+    handler.postDelayed(task, debounceMs)
+  }
+
+  private fun ensureConfigDir(applyPermissions: Boolean = false) {
+    val created = !configDir.exists() && configDir.mkdirs()
+    if (created || applyPermissions) {
+      applyOwnerOnlyPermissions(configDir, isDirectory = true)
+    }
   }
 
   private fun createMarker() {
@@ -191,6 +191,27 @@ class GatewayConfigManager(
     const val CONFIG_FILE_NAME = "gateway.ini"
     private const val MIGRATION_MARKER_NAME = ".migrated_from_prefs"
     const val DEFAULT_DEBOUNCE_MS = 300L
+
+    private const val IN_Q_OVERFLOW = 0x00004000
+
+    internal const val WATCH_MASK = FileObserver.CLOSE_WRITE or
+      FileObserver.MOVED_TO or
+      FileObserver.MOVED_FROM or
+      FileObserver.CREATE or
+      FileObserver.DELETE or
+      FileObserver.ATTRIB
+
+    internal fun shouldHandleObserverEvent(event: Int, path: String?): Boolean {
+      if (path == CONFIG_FILE_NAME) {
+        return (event and WATCH_MASK) != 0
+      }
+      if (path == null) {
+        // Directory-level events (path == null): ignore ATTRIB on configDir itself
+        // so chmod/chown/restorecon on the directory never trigger self-loops.
+        return (event and (IN_Q_OVERFLOW or FileObserver.DELETE_SELF or FileObserver.MOVE_SELF)) != 0
+      }
+      return false
+    }
 
     fun defaultConfigPath(context: Context): String =
       File(File(context.applicationContext.filesDir, CONFIG_SUBDIR), CONFIG_FILE_NAME).absolutePath

@@ -109,4 +109,63 @@ class LogRedactorAndFileWriterTest {
     assertFalse(File(dir, "gateway.log.2").exists())
     writer.close()
   }
+
+  @Test
+  fun shrinkingMaxFileSizeEnforcesTotalBudgetImmediatelyAcrossActiveAndBackups() {
+    // R3-08 regression: shrinking max_file_size_kb with unchanged max_files must immediately
+    // bring active + all backups within maxFileSizeBytes and total <= maxFileSizeBytes * maxFiles.
+    val dir = File(tempFolder.root, "logs-shrink")
+    var nowMs = 1_700_000_000_000L
+    val oldMaxPerFile = 256L * 1024L
+    val newMaxPerFile = 64L * 1024L
+    val maxFiles = 3
+    val writer = RotatingFileLogWriter(
+      logDir = dir,
+      maxFileSizeBytes = oldMaxPerFile,
+      maxFiles = maxFiles,
+      clockMillis = { nowMs },
+      timeZone = TimeZone.getTimeZone("UTC")
+    )
+
+    val payload = "X".repeat(900)
+    // Populate 3 files (~200 KiB each, ~600 KiB total) under the old 256 KiB x 3 policy.
+    repeat(750) { i ->
+      nowMs += 10L
+      assertTrue(writer.write(LogLevel.INFO, "Shrink", "seq=$i $payload", callId = "c1"))
+    }
+    val beforeFiles = writer.listLogFiles()
+    assertEquals(3, beforeFiles.size)
+    val totalBefore = beforeFiles.sumOf { it.length() }
+    assertTrue("Expected > 400 KiB before shrink, got $totalBefore", totalBefore > 400L * 1024L)
+
+    // Shrink per-file cap to 64 KiB while keeping maxFiles=3 -> total budget is 192 KiB.
+    writer.updatePolicy(maxFileSizeBytes = newMaxPerFile, maxFiles = maxFiles)
+    val afterFiles = writer.listLogFiles()
+    val totalAfter = afterFiles.sumOf { it.length() }
+    assertTrue("Expected <= $maxFiles files, got ${afterFiles.size}", afterFiles.size <= maxFiles)
+    assertTrue(
+      "Total bytes after shrink ($totalAfter) must be <= ${newMaxPerFile * maxFiles}",
+      totalAfter <= newMaxPerFile * maxFiles
+    )
+    for (f in afterFiles) {
+      assertTrue("File ${f.name} size=${f.length()} must be <= $newMaxPerFile", f.length() <= newMaxPerFile)
+      val lines = f.readLines(Charsets.UTF_8)
+      assertTrue("Trimmed file ${f.name} should preserve clean timestamped lines", lines.all { it.startsWith("2023-") })
+    }
+    // Newest entry must still be present in the active log.
+    assertTrue(writer.activeFile.readText(Charsets.UTF_8).contains("seq=749"))
+
+    // Subsequent writes continue to honor the smaller 64 KiB x 3 budget.
+    repeat(100) { i ->
+      nowMs += 10L
+      assertTrue(writer.write(LogLevel.INFO, "Shrink", "after=$i $payload", callId = "c2"))
+    }
+    val finalFiles = writer.listLogFiles()
+    assertTrue(finalFiles.size <= maxFiles)
+    assertTrue(finalFiles.sumOf { it.length() } <= newMaxPerFile * maxFiles)
+    for (f in finalFiles) {
+      assertTrue("Post-write file ${f.name} size=${f.length()} must be <= $newMaxPerFile", f.length() <= newMaxPerFile)
+    }
+    writer.close()
+  }
 }

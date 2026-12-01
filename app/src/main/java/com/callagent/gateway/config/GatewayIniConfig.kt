@@ -129,6 +129,25 @@ data class GatewayIniConfig(
   }
 
   /**
+   * Returns a copy of `this` keeping all restart-requiring fields while overlaying every
+   * non-disruptive live-updatable parameter from [source] (`logging.*`, `audio.agent_vol_step`,
+   * `audio.audio_diag`, `sms.translit_ascii`, `recovery.screen_off_wifi_rescue`).
+   */
+  fun withLiveSettingsFrom(source: GatewayIniConfig): GatewayIniConfig = copy(
+    audio = audio.copy(
+      agentVolStep = source.audio.agentVolStep,
+      audioDiag = source.audio.audioDiag
+    ),
+    sms = sms.copy(
+      translitAscii = source.sms.translitAscii
+    ),
+    logging = source.logging,
+    recovery = recovery.copy(
+      screenOffWifiRescue = source.recovery.screenOffWifiRescue
+    )
+  )
+
+  /**
    * Lists `section.key` names that differ from [other] — strictly WITHOUT secret values.
    */
   fun diffKeys(other: GatewayIniConfig): List<String> {

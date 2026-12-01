@@ -3,10 +3,10 @@ package com.callagent.gateway.service
 import android.content.Context
 import android.net.Network
 import com.callagent.gateway.config.GatewayIniConfig
+import com.callagent.gateway.gsm.GsmCallManager
 import com.callagent.gateway.pjsip.PjCallOrchestrator
 import com.callagent.gateway.pjsip.PjSipEngine
 import com.callagent.gateway.sip.engine.BridgeListener
-import com.callagent.gateway.sip.engine.BridgeState
 import com.callagent.gateway.sip.engine.SipConfig
 import com.callagent.gateway.sip.engine.SipGatewayRuntime
 import com.callagent.gateway.sip.engine.Stage1AudioMode
@@ -39,6 +39,7 @@ object SipGatewayRuntimeFactory {
     val gsmDialTimeoutMs: Long
     val rtpInactivityTimeoutMs: Long
     val ownNumberProvider: ((Int?) -> String)?
+    val simNumberLookup: GsmCallManager.SimNumberLookup?
     val stage1SipOnlyProvider: (() -> Boolean)?
     val dumpAudioProvider: (() -> Boolean)?
 
@@ -48,6 +49,10 @@ object SipGatewayRuntimeFactory {
       gsmDialTimeoutMs = iniConfig.gsm.dialTimeoutSec * 1000L
       rtpInactivityTimeoutMs = iniConfig.media.rtpInactivityTimeoutSec * 1000L
       ownNumberProvider = { slot -> iniConfig.gsm.resolveOwnNumberForSlot(slot) }
+      simNumberLookup = GsmCallManager.SimNumberLookup(
+        fallbackOwnNumber = iniConfig.gsm.ownNumber,
+        slotNumbers = iniConfig.gsm.ownNumberBySlot
+      )
       stage1SipOnlyProvider = { iniConfig.media.stage1SipOnly }
       dumpAudioProvider = { iniConfig.audio.dumpAudio }
     } else {
@@ -79,6 +84,7 @@ object SipGatewayRuntimeFactory {
       gsmDialTimeoutMs = 45_000L
       rtpInactivityTimeoutMs = 30_000L
       ownNumberProvider = null
+      simNumberLookup = null
       stage1SipOnlyProvider = null
       dumpAudioProvider = { false }
     }
@@ -90,6 +96,7 @@ object SipGatewayRuntimeFactory {
       audioMode = audioMode,
       dumpAudioProvider = dumpAudioProvider,
       ownNumberProvider = ownNumberProvider,
+      simNumberLookup = simNumberLookup,
       stage1SipOnlyProvider = stage1SipOnlyProvider,
       gsmDialTimeoutMs = gsmDialTimeoutMs,
       rtpInactivityTimeoutMs = rtpInactivityTimeoutMs
@@ -107,7 +114,7 @@ object SipGatewayRuntimeFactory {
       override val isRegistered: Boolean get() = engine.isRegistered
       override val bridgeStateName: String get() = orchestrator.bridgeState.name
       override val isCallActive: Boolean
-        get() = orchestrator.bridgeState != BridgeState.IDLE
+        get() = orchestrator.hasActiveOrPendingCall
       override val isMonitoring: Boolean get() = orchestrator.isMonitoring
       override val managesOwnRegistrationBackoff: Boolean = true
 

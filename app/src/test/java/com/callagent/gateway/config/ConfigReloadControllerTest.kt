@@ -2,12 +2,13 @@ package com.callagent.gateway.config
 
 import com.callagent.gateway.logging.LogLevel
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Verifies all 5 safe atomic reload scenarios from TZ §4.2.
+ * Verifies all 5 safe atomic reload scenarios from TZ §4.2 plus R3-04 & R3-07 regressions.
  */
 class ConfigReloadControllerTest {
 
@@ -51,7 +52,7 @@ class ConfigReloadControllerTest {
     val a3 = ctrl.onConfigContent(ini(), "fp-v1", callActive = false)
     assertTrue(a3 is ConfigReloadController.Action.ApplyInitial)
     val initial = a3 as ConfigReloadController.Action.ApplyInitial
-    ctrl.onApplySucceeded(initial.config, initial.fingerprint)
+    assertEquals(ConfigReloadController.Action.NoChange, ctrl.onApplySucceeded(initial.config, initial.fingerprint))
     assertEquals(ConfigReloadController.State.ACTIVE, ctrl.state)
     assertEquals("172.16.10.113", ctrl.activeConfig?.sip?.server)
   }
@@ -85,6 +86,7 @@ class ConfigReloadControllerTest {
     // Case 3: Edit during active call -> deferred.
     val a2 = ctrl.onConfigContent(ini(port = 5161), "fp-v2", callActive = true)
     assertTrue(a2 is ConfigReloadController.Action.DeferUntilIdle)
+    assertNull((a2 as ConfigReloadController.Action.DeferUntilIdle).liveApplied)
     assertEquals(5160, ctrl.activeConfig?.sip?.port)
     assertEquals(5161, ctrl.pendingConfig?.sip?.port)
 
@@ -119,6 +121,137 @@ class ConfigReloadControllerTest {
     assertEquals(-1, live.config.audio.agentVolStep)
     assertEquals(LogLevel.DEBUG, ctrl.activeConfig?.logging?.level)
     assertNull(ctrl.pendingConfig)
+  }
+
+  @Test
+  fun mixedEditDuringActiveCallAppliesLiveSettingsImmediatelyAndDefersRestartFields() {
+    // R3-07 regression: changing SIP port together with volume & log level during a call
+    // must apply volume and log level right away while deferring the SIP port restart.
+    val ctrl = ConfigReloadController()
+    val a1 = ctrl.onConfigContent(
+      ini(port = 5160, logLevel = "INFO", agentVolStep = 0),
+      "fp-v1",
+      callActive = false
+    ) as ConfigReloadController.Action.ApplyInitial
+    ctrl.onApplySucceeded(a1.config, a1.fingerprint)
+
+    val a2 = ctrl.onConfigContent(
+      ini(port = 5161, logLevel = "DEBUG", agentVolStep = 2),
+      "fp-v2",
+      callActive = true
+    ) as ConfigReloadController.Action.DeferUntilIdle
+    assertNotNull(a2.liveApplied)
+    assertEquals(5160, a2.liveApplied?.sip?.port)
+    assertEquals(2, a2.liveApplied?.audio?.agentVolStep)
+    assertEquals(LogLevel.DEBUG, a2.liveApplied?.logging?.level)
+    assertEquals(listOf("audio.agent_vol_step", "logging.level"), a2.liveChangedKeys)
+    assertEquals(5160, ctrl.activeConfig?.sip?.port)
+    assertEquals(2, ctrl.activeConfig?.audio?.agentVolStep)
+    assertEquals(LogLevel.DEBUG, ctrl.activeConfig?.logging?.level)
+    assertEquals(5161, ctrl.pendingConfig?.sip?.port)
+
+    // Coalescing mixed edit during the same call updates live settings again immediately.
+    val a3 = ctrl.onConfigContent(
+      ini(port = 5162, logLevel = "WARN", agentVolStep = -1),
+      "fp-v3",
+      callActive = true
+    ) as ConfigReloadController.Action.DeferUntilIdle
+    assertNotNull(a3.liveApplied)
+    assertEquals(5160, a3.liveApplied?.sip?.port)
+    assertEquals(-1, a3.liveApplied?.audio?.agentVolStep)
+    assertEquals(LogLevel.WARN, a3.liveApplied?.logging?.level)
+    assertEquals(5162, ctrl.pendingConfig?.sip?.port)
+
+    // When the call finishes, only the restart-requiring delta (sip.port) remains to apply.
+    val a4 = ctrl.onCallBecameIdle() as ConfigReloadController.Action.ApplyRestart
+    assertEquals(5160, a4.previous.sip.port)
+    assertEquals(-1, a4.previous.audio.agentVolStep)
+    assertEquals(LogLevel.WARN, a4.previous.logging.level)
+    assertEquals(5162, a4.next.sip.port)
+    assertEquals(listOf("sip.port"), a4.changedKeys)
+  }
+
+  @Test
+  fun inFlightRestartQueuesNewerEditAndAppliesItUponCompletionWithoutOverwriting() {
+    // R3-04 regression: A -> B (restart in flight) -> C (reverts port + DEBUG log).
+    // Completing B must NOT leave active=B while disk=C; it must immediately emit follow-up for C.
+    val ctrl = ConfigReloadController()
+    val init = ctrl.onConfigContent(
+      ini(port = 5060, logLevel = "INFO"),
+      "fp-A",
+      callActive = false
+    ) as ConfigReloadController.Action.ApplyInitial
+    ctrl.onApplySucceeded(init.config, init.fingerprint)
+
+    val restartB = ctrl.onConfigContent(
+      ini(port = 5160, logLevel = "INFO"),
+      "fp-B",
+      callActive = false
+    ) as ConfigReloadController.Action.ApplyRestart
+    assertEquals(5160, ctrl.inFlightConfig?.sip?.port)
+
+    // File C arrives while B is still restarting: queued instead of racing with B.
+    val whileApplyingC = ctrl.onConfigContent(
+      ini(port = 5060, logLevel = "DEBUG"),
+      "fp-C",
+      callActive = false
+    )
+    assertTrue(whileApplyingC is ConfigReloadController.Action.DeferUntilIdle)
+    assertEquals(5060, ctrl.pendingConfig?.sip?.port)
+    assertEquals(LogLevel.DEBUG, ctrl.pendingConfig?.logging?.level)
+
+    // B finishes -> controller immediately emits ApplyRestart(B -> C).
+    val followUp = ctrl.onApplySucceeded(restartB.next, restartB.fingerprint, callActive = false)
+    assertTrue(
+      "Expected ApplyRestart for queued C, got $followUp",
+      followUp is ConfigReloadController.Action.ApplyRestart
+    )
+    val restartC = followUp as ConfigReloadController.Action.ApplyRestart
+    assertEquals(5160, restartC.previous.sip.port)
+    assertEquals(5060, restartC.next.sip.port)
+    assertEquals(LogLevel.DEBUG, restartC.next.logging.level)
+
+    val done = ctrl.onApplySucceeded(restartC.next, restartC.fingerprint, callActive = false)
+    assertEquals(ConfigReloadController.Action.NoChange, done)
+    assertEquals(5060, ctrl.activeConfig?.sip?.port)
+    assertEquals(LogLevel.DEBUG, ctrl.activeConfig?.logging?.level)
+    assertNull(ctrl.inFlightConfig)
+    assertNull(ctrl.pendingConfig)
+
+    // Sub-case: live-only change relative to in-flight restart finishes as ApplyLiveOnly (no extra restart).
+    val restartD = ctrl.onConfigContent(
+      ini(port = 5170, logLevel = "DEBUG"),
+      "fp-D",
+      callActive = false
+    ) as ConfigReloadController.Action.ApplyRestart
+    val whileApplyingE = ctrl.onConfigContent(
+      ini(port = 5170, logLevel = "ERROR"),
+      "fp-E",
+      callActive = false
+    )
+    assertTrue(whileApplyingE is ConfigReloadController.Action.DeferUntilIdle)
+    val liveFollowUp = ctrl.onApplySucceeded(restartD.next, restartD.fingerprint, callActive = false)
+    assertTrue(
+      "Expected ApplyLiveOnly for live-only queued E, got $liveFollowUp",
+      liveFollowUp is ConfigReloadController.Action.ApplyLiveOnly
+    )
+    assertEquals(5170, ctrl.activeConfig?.sip?.port)
+    assertEquals(LogLevel.ERROR, ctrl.activeConfig?.logging?.level)
+  }
+
+  @Test
+  fun duplicateReloadWhileInitialApplyInFlightReturnsNoChange() {
+    // R3-04 regression: two identical reloads before the first startup completes must emit only one ApplyInitial.
+    val ctrl = ConfigReloadController()
+    val first = ctrl.onConfigContent(ini(port = 5160), "fp-init", callActive = false)
+    assertTrue(first is ConfigReloadController.Action.ApplyInitial)
+
+    val second = ctrl.onConfigContent(ini(port = 5160), "fp-init", callActive = false)
+    assertEquals(ConfigReloadController.Action.NoChange, second)
+
+    val initial = first as ConfigReloadController.Action.ApplyInitial
+    assertEquals(ConfigReloadController.Action.NoChange, ctrl.onApplySucceeded(initial.config, initial.fingerprint))
+    assertEquals(5160, ctrl.activeConfig?.sip?.port)
   }
 
   @Test

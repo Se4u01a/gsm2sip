@@ -41,6 +41,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Call orchestrator for PJSIP 2.18 (Stage 2–3 GSM <-> SIP audio bridge).
@@ -66,6 +67,7 @@ class PjCallOrchestrator(
   private val audioMode: Stage1AudioMode = Stage1AudioMode.GSM_BRIDGE,
   private val dumpAudioProvider: (() -> Boolean)? = null,
   private val ownNumberProvider: ((slot: Int?) -> String)? = null,
+  private val simNumberLookup: GsmCallManager.SimNumberLookup? = null,
   private val stage1SipOnlyProvider: (() -> Boolean)? = null,
   private val audioSessionFactory: (portRateHz: Int, generation: Int, streamStatProvider: () -> String?) -> GsmAudioSession = { rate, gen, statProvider ->
     GsmAudioEngine(
@@ -82,7 +84,13 @@ class PjCallOrchestrator(
     RootShell.execForOutput("dumpsys media.audio_flinger 2>/dev/null", timeoutMs = 2_000L)
   },
   private val gsmDialer: (destination: String, outboundCid: String?, headless: Boolean) -> Boolean = { dst, cid, headless ->
-    GsmCallManager.makeCall(context = context, destination = dst, outboundCid = cid, headless = headless)
+    GsmCallManager.makeCall(
+      context = context,
+      destination = dst,
+      outboundCid = cid,
+      headless = headless,
+      simNumberLookup = simNumberLookup
+    )
   },
   private val gsmAnswerer: (Call) -> Unit = { call -> GsmCallManager.answerCall(call) },
   private val gsmRejecter: (Call) -> Unit = { call -> GsmCallManager.rejectCall(call) },
@@ -107,6 +115,15 @@ class PjCallOrchestrator(
   @Volatile
   var bridgeState: BridgeState = BridgeState.IDLE
     private set
+
+  /** True whenever a call is active OR queued waiting on audio HAL drain. */
+  val hasActiveOrPendingCall: Boolean
+    get() = bridgeState != BridgeState.IDLE ||
+      activeSipCall != null ||
+      activeGsmCall != null ||
+      pendingIncomingGsm != null ||
+      pendingOutgoingSip != null ||
+      pendingDialNumber != null
 
   @Volatile
   var listener: BridgeListener? = null
@@ -173,6 +190,9 @@ class PjCallOrchestrator(
 
   @Volatile
   private var activeAudioSession: GsmAudioSession? = null
+
+  @Volatile
+  private var activeAudioStopNotified: AtomicBoolean? = null
 
   @Volatile
   private var pendingIncomingGsm: Pair<Call, String>? = null
@@ -262,6 +282,9 @@ class PjCallOrchestrator(
         if (pendingDialNumber == number) {
           pendingDialNumber = null
           emitLog("Dialler call to $number cancelled — audio HAL drain wait timed out")
+          if (bridgeState == BridgeState.IDLE) {
+            listener?.onStateChanged(BridgeState.IDLE, "Pending dialler call timed out")
+          }
         }
       }
       return@dispatch
@@ -514,6 +537,9 @@ class PjCallOrchestrator(
           } catch (e: Exception) {
             Log.w(TAG, "Pending GSM reject warning: ${e.message}")
           }
+          if (bridgeState == BridgeState.IDLE) {
+            listener?.onStateChanged(BridgeState.IDLE, "Pending incoming GSM call timed out")
+          }
         }
       }
       return@dispatch
@@ -587,6 +613,9 @@ class PjCallOrchestrator(
     if (pendingIncomingGsm?.first === call) {
       pendingIncomingGsm = null
       emitLog("Pending incoming GSM call ended while waiting for audio HAL drain")
+      if (bridgeState == BridgeState.IDLE) {
+        listener?.onStateChanged(BridgeState.IDLE, "Pending incoming GSM call ended")
+      }
       return@dispatch
     }
     if (handleOrphanOutgoingGsmCallback(call, hangupIfActive = false, isTerminal = true)) {
@@ -861,6 +890,8 @@ class PjCallOrchestrator(
     val session = audioSessionFactory(normalizedRate, sipHandle.generation.toInt()) {
       sipEngine.getCallStreamStatSummary(sipHandle)
     }
+    val stopNotified = AtomicBoolean(false)
+    val lastAudioError = AtomicReference<String?>(null)
     session.agentMuted = currentAgentMuted
     session.listener = object : GsmAudioEngine.Listener {
       override fun onAudioStarted() {
@@ -874,16 +905,20 @@ class PjCallOrchestrator(
       }
 
       override fun onAudioError(error: String) {
+        lastAudioError.set(error)
         dispatch {
           emitLog("WARN: GSM audio error: $error")
         }
       }
 
       override fun onAudioStopped() {
-        onAudioSessionStopped(drainGen)
+        if (stopNotified.compareAndSet(false, true)) {
+          onAudioSessionStopped(drainGen)
+        }
       }
     }
     activeAudioSession = session
+    activeAudioStopNotified = stopNotified
 
     try {
       audioLifecycleExecutor.execute {
@@ -904,18 +939,52 @@ class PjCallOrchestrator(
           return@execute
         }
         session.agentMuted = currentAgentMuted
+        var startExceptionMessage: String? = null
         val started = try {
           session.start()
         } catch (e: Exception) {
           Log.e(TAG, "GsmAudioSession.start() threw: ${e.message}", e)
+          startExceptionMessage = e.message ?: e.javaClass.simpleName
           false
         }
         if (!started || stopped.get() || callGeneration.get() != gen) {
-          session.stop()
+          try {
+            session.stop()
+          } catch (e: Exception) {
+            Log.w(TAG, "GsmAudioSession.stop() warning after failed start: ${e.message}")
+          }
+        }
+        if (!started && !stopped.get() && callGeneration.get() == gen) {
+          val reasonDetail = startExceptionMessage ?: lastAudioError.get()
+          val detail = if (!reasonDetail.isNullOrBlank()) {
+            "GSM audio start failed ($reasonDetail)"
+          } else {
+            "GSM audio start failed"
+          }
+          dispatch {
+            if (!stopped.get() && callGeneration.get() == gen && activeAudioSession === session) {
+              emitLog("ERROR: $detail — tearing down bridged call")
+              listener?.onError(detail)
+              tearDown(detail)
+            }
+          }
         }
       }
     } catch (_: RejectedExecutionException) {
-      session.stop()
+      try {
+        session.stop()
+      } catch (_: Exception) {
+      }
+      if (!stopped.get()) {
+        dispatch {
+          if (!stopped.get() && callGeneration.get() == gen && activeAudioSession === session) {
+            val detail = "GSM audio start rejected"
+            emitLog("ERROR: $detail — tearing down bridged call")
+            listener?.onError(detail)
+            tearDown(detail)
+          }
+        }
+      }
     }
   }
 
@@ -1243,7 +1312,9 @@ class PjCallOrchestrator(
       activeSipCall == null &&
       activeGsmCall == null &&
       activeAudioSession == null &&
-      pendingOutgoingSip == null
+      pendingIncomingGsm == null &&
+      pendingOutgoingSip == null &&
+      pendingDialNumber == null
     ) {
       return
     }
@@ -1253,16 +1324,25 @@ class PjCallOrchestrator(
     rtpMonitor.reset()
     setState(BridgeState.TEARING_DOWN, reason)
 
+    val pendingGsm = pendingIncomingGsm
+    pendingIncomingGsm = null
+    val pendingSip = pendingOutgoingSip
     pendingOutgoingSip = null
+    pendingDialNumber = null
     dtmfTracker.flush()
     dtmfCancelSink()
     mediaReadiness.reset()
 
     val audio = activeAudioSession
+    val audioStopFlag = activeAudioStopNotified
     activeAudioSession = null
+    activeAudioStopNotified = null
     if (audio != null) {
-      // Keep audioReady=false until onAudioStopped() + Qualcomm HAL drain completes.
-      audioReady = false
+      // Keep audioReady=false only if onAudioStopped() has not already fired
+      // (e.g. during a failed start() that already released audio and triggered drain).
+      if (audioStopFlag?.get() != true) {
+        audioReady = false
+      }
       try {
         audio.stop()
       } catch (e: Exception) {
@@ -1274,6 +1354,21 @@ class PjCallOrchestrator(
     activeSipCall = null
     if (sip != null) {
       sipEngine.hangup(sip)
+    } else if (pendingSip != null) {
+      sipEngine.hangup(pendingSip.handle)
+    }
+
+    if (pendingGsm != null) {
+      val pendingCall = pendingGsm.first
+      try {
+        if (callStateOf(pendingCall) == Call.STATE_RINGING) {
+          gsmRejecter(pendingCall)
+        } else {
+          gsmHanger(pendingCall)
+        }
+      } catch (e: Exception) {
+        Log.w(TAG, "Pending GSM cleanup warning: ${e.message}")
+      }
     }
 
     disconnectingGraceScheduled = false

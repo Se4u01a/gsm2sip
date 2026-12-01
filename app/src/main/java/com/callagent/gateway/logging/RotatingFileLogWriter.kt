@@ -3,6 +3,7 @@ package com.callagent.gateway.logging
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -105,16 +106,22 @@ class RotatingFileLogWriter(
   }
 
   /**
-   * Updates rotation policy dynamically on INI reload and prunes excess backups immediately.
+   * Updates rotation policy dynamically on INI reload and immediately enforces
+   * both [maxFiles] and [maxFileSizeBytes] across the active log and all backups
+   * so total disk footprint stays within `maxFileSizeBytes * maxFiles`.
    */
   fun updatePolicy(maxFileSizeBytes: Long, maxFiles: Int) {
     synchronized(lock) {
       maxBytes = maxFileSizeBytes.coerceAtLeast(MIN_FILE_SIZE_BYTES)
       maxFileCount = maxFiles.coerceAtLeast(1)
+      closeStreamLocked()
       pruneExcessBackupsLocked()
-      if (currentFileSize > maxBytes) {
-        rotateLocked()
+      trimFileToMaxBytesLocked(activeFile, isBackup = false)
+      for (i in 1 until maxFileCount) {
+        trimFileToMaxBytesLocked(backupFile(i), isBackup = true)
       }
+      compactBackupIndicesLocked()
+      currentFileSize = if (activeFile.isFile) activeFile.length() else 0L
     }
   }
 
@@ -188,10 +195,127 @@ class RotatingFileLogWriter(
     val files = logDir.listFiles() ?: return
     val prefix = "$baseFileName."
     for (f in files) {
+      if (f.name.endsWith(".trim.tmp")) {
+        f.delete()
+        continue
+      }
       if (!f.name.startsWith(prefix)) continue
       val idx = f.name.removePrefix(prefix).toIntOrNull() ?: continue
-      if (idx >= maxFileCount) {
+      if (idx < 1 || idx >= maxFileCount) {
         f.delete()
+      }
+    }
+  }
+
+  private fun compactBackupIndicesLocked() {
+    var nextSlot = 1
+    for (i in 1 until maxFileCount) {
+      val src = backupFile(i)
+      if (!src.isFile) continue
+      if (i != nextSlot) {
+        val dst = backupFile(nextSlot)
+        if (dst.exists()) dst.delete()
+        src.renameTo(dst)
+      }
+      nextSlot++
+    }
+  }
+
+  private fun trimFileToMaxBytesLocked(file: File, isBackup: Boolean) {
+    if (!file.isFile) return
+    val len = file.length()
+    if (len <= maxBytes) return
+
+    var copyStart = -1L
+    try {
+      RandomAccessFile(file, "r").use { raf ->
+        val windowStart = len - maxBytes
+        if (windowStart > 0L) {
+          raf.seek(windowStart - 1L)
+          if (raf.read() == '\n'.code) {
+            copyStart = windowStart
+          }
+        }
+        if (copyStart < 0L) {
+          raf.seek(windowStart)
+          val scanBuf = ByteArray(8192)
+          var offset = windowStart
+          while (offset < len) {
+            val read = raf.read(scanBuf)
+            if (read <= 0) break
+            for (idx in 0 until read) {
+              if (scanBuf[idx] == '\n'.code.toByte()) {
+                val candidate = offset + idx + 1L
+                if (candidate < len) {
+                  copyStart = candidate
+                }
+                offset = len
+                break
+              }
+            }
+            offset += read
+          }
+        }
+      }
+    } catch (_: Exception) {
+      copyStart = -1L
+    }
+
+    if (copyStart < 0L || copyStart >= len) {
+      if (isBackup) {
+        file.delete()
+      } else {
+        try {
+          FileOutputStream(file, false).close()
+          applyOwnerOnlyPermissions(file, isDirectory = false)
+        } catch (_: Exception) {
+          file.delete()
+        }
+      }
+      return
+    }
+
+    val tmp = File(logDir, "${file.name}.trim.tmp")
+    try {
+      RandomAccessFile(file, "r").use { raf ->
+        raf.seek(copyStart)
+        FileOutputStream(tmp, false).use { out ->
+          val buf = ByteArray(8192)
+          var remaining = len - copyStart
+          while (remaining > 0L) {
+            val toRead = minOf(buf.size.toLong(), remaining).toInt()
+            val n = raf.read(buf, 0, toRead)
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            remaining -= n
+          }
+          out.flush()
+        }
+      }
+      applyOwnerOnlyPermissions(tmp, isDirectory = false)
+      var replaced = tmp.renameTo(file)
+      if (!replaced && file.delete()) {
+        replaced = tmp.renameTo(file)
+      }
+      if (!replaced) {
+        FileOutputStream(file, false).use { out ->
+          tmp.inputStream().use { it.copyTo(out) }
+          out.flush()
+        }
+      }
+      applyOwnerOnlyPermissions(file, isDirectory = false)
+    } catch (_: Exception) {
+      if (isBackup) {
+        file.delete()
+      } else {
+        try {
+          FileOutputStream(file, false).close()
+        } catch (_: Exception) {
+        }
+      }
+    } finally {
+      if (tmp.exists()) {
+        tmp.delete()
       }
     }
   }

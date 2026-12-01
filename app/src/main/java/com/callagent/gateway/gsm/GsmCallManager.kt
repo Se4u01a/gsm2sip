@@ -439,11 +439,27 @@ object GsmCallManager {
      * Telecom's "which SIM?" — so it must name its SIM or be refused.  The
      * in-app dialler passes false and lets a dual-SIM phone ask.
      */
+    /**
+     * Explicit configured SIM phone numbers (used by INI-driven pjsip flavor so
+     * outbound SIM selection never falls back to legacy SharedPreferences).
+     */
+    data class SimNumberLookup(
+        val fallbackOwnNumber: String = "",
+        val slotNumbers: Map<Int, String> = emptyMap()
+    ) {
+        fun numberForSlot(slot: Int): String? =
+            slotNumbers[slot]?.trim()?.ifEmpty { null }
+    }
+
+    /** Active INI SIM numbers when running in INI mode; null uses legacy SharedPreferences. */
+    @Volatile var configuredSimNumbers: SimNumberLookup? = null
+
     fun makeCall(
         context: Context,
         destination: String,
         outboundCid: String? = null,
         headless: Boolean = false,
+        simNumberLookup: SimNumberLookup? = null,
     ): Boolean {
         if (isMmiCode(destination)) {
             Log.e(TAG, "Refusing to placeCall for MMI/USSD dial string: $destination")
@@ -461,11 +477,11 @@ object GsmCallManager {
         val sims = simPhoneAccounts(context, telecom)
         val account = when {
             sims.size == 1 -> sims.single().also {
-                if (outboundCid != null && findPhoneAccountForCid(context, telecom, outboundCid) == null) {
+                if (outboundCid != null && findPhoneAccountForCid(context, telecom, outboundCid, simNumberLookup) == null) {
                     Log.i(TAG, "Outbound CID $outboundCid matches no SIM; single SIM, dialling on it anyway")
                 }
             }
-            outboundCid != null -> findPhoneAccountForCid(context, telecom, outboundCid)
+            outboundCid != null -> findPhoneAccountForCid(context, telecom, outboundCid, simNumberLookup)
             else -> null
         }
         if (account == null && (headless || outboundCid != null)) {
@@ -556,10 +572,20 @@ object GsmCallManager {
     private fun findPhoneAccountForCid(
         context: Context,
         telecom: TelecomManager,
-        outboundCid: String
+        outboundCid: String,
+        simNumberLookup: SimNumberLookup? = null
     ): PhoneAccountHandle? {
-        val prefs = context.getSharedPreferences("gateway", Context.MODE_PRIVATE)
-        val configuredFallback = prefs.getString("own_number", "")?.trim().orEmpty()
+        val lookup = simNumberLookup ?: configuredSimNumbers
+        val prefs = if (lookup == null) {
+            context.getSharedPreferences("gateway", Context.MODE_PRIVATE)
+        } else {
+            null
+        }
+        val configuredFallback = if (lookup != null) {
+            lookup.fallbackOwnNumber.trim()
+        } else {
+            prefs?.getString("own_number", "")?.trim().orEmpty()
+        }
         val accounts = try {
             telecom.callCapablePhoneAccounts
         } catch (e: Exception) {
@@ -592,9 +618,13 @@ object GsmCallManager {
             }
             if (slot < 0) continue
 
-            val slotNumber = prefs.getString("own_number_slot_$slot", "")
-                ?.trim()
-                ?.ifEmpty { null }
+            val slotNumber = if (lookup != null) {
+                lookup.numberForSlot(slot)
+            } else {
+                prefs?.getString("own_number_slot_$slot", "")
+                    ?.trim()
+                    ?.ifEmpty { null }
+            }
             val configured = slotNumber ?: if (accounts.size == 1 || slot == lowestActiveSlot) {
                 configuredFallback
             } else {

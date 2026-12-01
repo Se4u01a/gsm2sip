@@ -39,6 +39,9 @@ import com.callagent.gateway.config.GatewayIniConfig
 import com.callagent.gateway.sip.engine.SipGatewayRuntime
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
@@ -72,6 +75,9 @@ class GatewayService : Service() {
     @Volatile private var configStatusLabel: String = "UNINITIALIZED"
     @Volatile private var configErrorSummary: String = ""
     @Volatile private var lastInitFailureMessage: String = ""
+    private val iniApplyExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "gateway-ini-apply").apply { isDaemon = true }
+    }
 
     // ── Call tracking ───────────────────────────────────
     private var onlineSince = 0L
@@ -1175,6 +1181,10 @@ class GatewayService : Service() {
         )
         GsmCallManager.agentVolumeStep = cfg.audio.agentVolStep
         GsmCallManager.setProfileOverride(cfg.audio.profile)
+        GsmCallManager.configuredSimNumbers = GsmCallManager.SimNumberLookup(
+            fallbackOwnNumber = cfg.gsm.ownNumber,
+            slotNumbers = cfg.gsm.ownNumberBySlot
+        )
         screenOffWifiRescueEnabled = cfg.recovery.screenOffWifiRescue
     }
 
@@ -1311,9 +1321,14 @@ class GatewayService : Service() {
             }
             is ConfigReloadController.Action.DeferUntilIdle -> {
                 for (w in action.warnings) broadcastLog("WARN: $w")
+                if (action.liveApplied != null) {
+                    applyLiveSettings(action.liveApplied)
+                    activeIniConfig = action.liveApplied
+                    broadcastLog("INI live-applied during call ($reason): keys=${action.liveChangedKeys.joinToString()}")
+                }
                 configStatusLabel = "PENDING_RELOAD"
                 configErrorSummary = ""
-                broadcastLog("INI reload deferred until call ends ($reason): keys=${action.changedKeys.joinToString()}")
+                broadcastLog("INI reload deferred ($reason): keys=${action.changedKeys.joinToString()}")
                 broadcastCurrentStatus()
             }
             is ConfigReloadController.Action.ApplyInitial -> {
@@ -1371,6 +1386,16 @@ class GatewayService : Service() {
                 )
                 true
             }
+            is ConfigReloadController.Action.ApplyLiveOnly -> {
+                for (w in action.warnings) broadcastLog("WARN: $w")
+                applyLiveSettings(action.config)
+                activeIniConfig = action.config
+                configStatusLabel = "OK"
+                configErrorSummary = ""
+                broadcastLog("INI live-reloaded after call end: keys=${action.changedKeys.joinToString()}")
+                broadcastCurrentStatus()
+                true
+            }
             else -> false
         }
     }
@@ -1381,69 +1406,142 @@ class GatewayService : Service() {
         previous: GatewayIniConfig?,
         forceAppOps: Boolean
     ) {
-        applyLiveSettings(target)
-        cfgServer = target.sip.server
-        cfgPort = target.sip.port
-        cfgUser = target.sip.user
-        cfgPass = target.sip.pass
         initializing.set(true)
         initializingSince = System.currentTimeMillis()
-        val gen = initGeneration.incrementAndGet()
-        thread(name = "gateway-ini-apply") {
-            try {
-                if (forceAppOps) {
-                    forceAllowRecordAudio()
-                }
-                val ok = initSipClient(gen, iniConfig = target)
-                val stillCurrent = !stopped && gen == initGeneration.get()
-                if (!stillCurrent) return@thread
-                if (ok) {
-                    configManager?.controller?.onApplySucceeded(target, fingerprint)
-                    activeIniConfig = target
-                    configStatusLabel = "OK"
-                    configErrorSummary = ""
-                    broadcastLog("INI active: ${target.toRedactedSummary()}")
-                    broadcastCurrentStatus()
-                } else {
-                    val err = lastInitFailureMessage.ifBlank { "Local SIP runtime start failed" }
-                    val failAction = configManager?.controller?.onLocalApplyFailed(target, err)
-                    when (failAction) {
-                        is ConfigReloadController.Action.RollbackToPrevious -> {
-                            val prev = failAction.previous
-                            GatewayLog.e(TAG, "INI apply failed ($err) — rolling back to previous valid config")
-                            broadcastLog("ERROR: INI apply failed ($err) — rolling back to previous config")
-                            applyLiveSettings(prev)
-                            cfgServer = prev.sip.server
-                            cfgPort = prev.sip.port
-                            cfgUser = prev.sip.user
-                            cfgPass = prev.sip.pass
-                            val rbOk = initSipClient(gen, iniConfig = prev)
-                            activeIniConfig = prev
-                            configStatusLabel = "CONFIG_ERROR"
-                            configErrorSummary = "Rolled back after apply failure: $err"
-                            if (!rbOk) {
-                                GatewayLog.e(TAG, "Rollback restart also failed: $lastInitFailureMessage")
-                            }
+        val initialGen = initGeneration.incrementAndGet()
+        try {
+            iniApplyExecutor.execute {
+                try {
+                    var currentTarget = target
+                    var currentFp = fingerprint
+                    var currentPrev = previous
+                    var currentForceAppOps = forceAppOps
+                    var currentGen = initialGen
+
+                    while (true) {
+                        if (stopped || currentGen != initGeneration.get()) {
+                            configManager?.controller?.onApplyCancelled()
+                            return@execute
+                        }
+                        applyLiveSettings(currentTarget)
+                        cfgServer = currentTarget.sip.server
+                        cfgPort = currentTarget.sip.port
+                        cfgUser = currentTarget.sip.user
+                        cfgPass = currentTarget.sip.pass
+                        if (currentForceAppOps) {
+                            forceAllowRecordAudio()
+                        }
+                        val ok = initSipClient(currentGen, iniConfig = currentTarget)
+                        val stillCurrent = !stopped && currentGen == initGeneration.get()
+                        if (!stillCurrent) {
+                            configManager?.controller?.onApplyCancelled()
+                            return@execute
+                        }
+
+                        val followUp: ConfigReloadController.Action = if (ok) {
+                            activeIniConfig = currentTarget
+                            configStatusLabel = "OK"
+                            configErrorSummary = ""
+                            broadcastLog("INI active: ${currentTarget.toRedactedSummary()}")
                             broadcastCurrentStatus()
-                        }
-                        is ConfigReloadController.Action.StartupApplyFailed -> {
-                            configStatusLabel = "WAITING_FOR_CONFIG"
-                            configErrorSummary = err
-                            fatalConfigError = true
-                            runCatching { updateNotification(NotifState.ERROR, "Config apply failed") }
-                            broadcastStatus("CONFIG_ERROR", err)
-                        }
-                        else -> {
-                            if (previous != null) {
-                                applyLiveSettings(previous)
-                                activeIniConfig = previous
+                            configManager?.controller?.onApplySucceeded(
+                                applied = currentTarget,
+                                fingerprint = currentFp,
+                                callActive = sipRuntime?.isCallActive == true
+                            ) ?: ConfigReloadController.Action.NoChange
+                        } else {
+                            val err = lastInitFailureMessage.ifBlank { "Local SIP runtime start failed" }
+                            val failAction = configManager?.controller?.onLocalApplyFailed(currentTarget, err)
+                            when (failAction) {
+                                is ConfigReloadController.Action.RollbackToPrevious -> {
+                                    val prev = failAction.previous
+                                    GatewayLog.e(TAG, "INI apply failed ($err) — rolling back to previous valid config")
+                                    broadcastLog("ERROR: INI apply failed ($err) — rolling back to previous config")
+                                    applyLiveSettings(prev)
+                                    cfgServer = prev.sip.server
+                                    cfgPort = prev.sip.port
+                                    cfgUser = prev.sip.user
+                                    cfgPass = prev.sip.pass
+                                    val rbOk = initSipClient(currentGen, iniConfig = prev)
+                                    activeIniConfig = prev
+                                    configStatusLabel = "CONFIG_ERROR"
+                                    configErrorSummary = "Rolled back after apply failure: $err"
+                                    if (!rbOk) {
+                                        GatewayLog.e(TAG, "Rollback restart also failed: $lastInitFailureMessage")
+                                    }
+                                    broadcastCurrentStatus()
+                                }
+                                is ConfigReloadController.Action.StartupApplyFailed -> {
+                                    configStatusLabel = "WAITING_FOR_CONFIG"
+                                    configErrorSummary = err
+                                    fatalConfigError = true
+                                    runCatching { updateNotification(NotifState.ERROR, "Config apply failed") }
+                                    broadcastStatus("CONFIG_ERROR", err)
+                                }
+                                else -> {
+                                    if (currentPrev != null) {
+                                        applyLiveSettings(currentPrev)
+                                        activeIniConfig = currentPrev
+                                    }
+                                }
                             }
+                            configManager?.controller?.consumePending(
+                                callActive = sipRuntime?.isCallActive == true
+                            ) ?: ConfigReloadController.Action.NoChange
+                        }
+
+                        when (followUp) {
+                            is ConfigReloadController.Action.ApplyRestart -> {
+                                for (w in followUp.warnings) broadcastLog("WARN: $w")
+                                broadcastLog("Applying queued INI reload: keys=${followUp.changedKeys.joinToString()}")
+                                currentTarget = followUp.next
+                                currentFp = followUp.fingerprint
+                                currentPrev = followUp.previous
+                                currentForceAppOps = false
+                                currentGen = initGeneration.incrementAndGet()
+                            }
+                            is ConfigReloadController.Action.ApplyInitial -> {
+                                for (w in followUp.warnings) broadcastLog("WARN: $w")
+                                broadcastLog("Applying queued initial INI config")
+                                currentTarget = followUp.config
+                                currentFp = followUp.fingerprint
+                                currentPrev = null
+                                currentForceAppOps = true
+                                currentGen = initGeneration.incrementAndGet()
+                            }
+                            is ConfigReloadController.Action.ApplyLiveOnly -> {
+                                for (w in followUp.warnings) broadcastLog("WARN: $w")
+                                applyLiveSettings(followUp.config)
+                                activeIniConfig = followUp.config
+                                configStatusLabel = "OK"
+                                configErrorSummary = ""
+                                broadcastLog("INI live-reloaded after apply: keys=${followUp.changedKeys.joinToString()}")
+                                broadcastCurrentStatus()
+                                return@execute
+                            }
+                            is ConfigReloadController.Action.DeferUntilIdle -> {
+                                for (w in followUp.warnings) broadcastLog("WARN: $w")
+                                if (followUp.liveApplied != null) {
+                                    applyLiveSettings(followUp.liveApplied)
+                                    activeIniConfig = followUp.liveApplied
+                                    broadcastLog("INI live-applied during call: keys=${followUp.liveChangedKeys.joinToString()}")
+                                }
+                                configStatusLabel = "PENDING_RELOAD"
+                                configErrorSummary = ""
+                                broadcastLog("Queued INI reload deferred until call ends: keys=${followUp.changedKeys.joinToString()}")
+                                broadcastCurrentStatus()
+                                return@execute
+                            }
+                            else -> return@execute
                         }
                     }
+                } finally {
+                    initializing.set(false)
                 }
-            } finally {
-                initializing.set(false)
             }
+        } catch (_: RejectedExecutionException) {
+            configManager?.controller?.onApplyCancelled()
+            initializing.set(false)
         }
     }
 
@@ -1768,6 +1866,7 @@ class GatewayService : Service() {
         if (stopped) return
         stopped = true
         initGeneration.incrementAndGet()
+        configManager?.controller?.onApplyCancelled()
         onlineSince = 0L
         Log.i(TAG, "Stopping gateway")
         val oldRuntime = runtimeRef.getAndSet(null)
@@ -1784,6 +1883,10 @@ class GatewayService : Service() {
 
     override fun onDestroy() {
         configManager?.stopWatching()
+        iniApplyExecutor.shutdownNow()
+        if (SipGatewayRuntimeFactory.usesIniConfig) {
+            GsmCallManager.configuredSimNumbers = null
+        }
         unregisterNetworkCallback()
         stopGateway()
         GatewayLog.close()

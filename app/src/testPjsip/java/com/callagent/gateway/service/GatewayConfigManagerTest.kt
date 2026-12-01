@@ -2,6 +2,9 @@ package com.callagent.gateway.service
 
 import android.content.Context
 import android.os.Build
+import android.os.FileObserver
+import android.os.Handler
+import android.os.Looper
 import com.callagent.gateway.config.ConfigReloadController
 import com.callagent.gateway.config.SharedPrefsMigrator
 import org.junit.After
@@ -13,7 +16,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermission
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [Build.VERSION_CODES.UPSIDE_DOWN_CAKE])
@@ -122,5 +130,95 @@ class GatewayConfigManagerTest {
     val a3 = manager.controller.onCallBecameIdle()
     assertTrue(a3 is ConfigReloadController.Action.ApplyRestart)
     assertEquals("172.16.10.114", (a3 as ConfigReloadController.Action.ApplyRestart).next.sip.server)
+  }
+
+  @Test
+  fun evaluateDiskConfigDoesNotChmodConfigDirAndObserverIgnoresDirectoryAttribEvents() {
+    // R3-06 regression: read-only evaluateDiskConfig() must not mutate configDir permissions
+    // (which triggers IN_ATTRIB on Linux), and directory-level ATTRIB (path == null) must not
+    // schedule reloads, while atomic replacement of gateway.ini coalesces to a single reload.
+    val customManager = GatewayConfigManager(
+      context = context,
+      debounceMs = 50L,
+      handler = Handler(Looper.getMainLooper())
+    )
+    customManager.writeIniAtomically(
+      """
+      [sip]
+      server = 172.16.10.113
+      port = 5160
+      user = gsm2sip
+      pass = secret1
+      """.trimIndent()
+    )
+
+    // On POSIX filesystems (Linux/Docker), verify evaluateDiskConfig() does NOT alter dir mode.
+    val dirPath = customManager.configDir.toPath()
+    val posixSupported = try {
+      Files.setPosixFilePermissions(
+        dirPath,
+        setOf(
+          PosixFilePermission.OWNER_READ,
+          PosixFilePermission.OWNER_WRITE,
+          PosixFilePermission.OWNER_EXECUTE,
+          PosixFilePermission.GROUP_READ,
+          PosixFilePermission.GROUP_EXECUTE
+        )
+      )
+      true
+    } catch (_: UnsupportedOperationException) {
+      false
+    }
+
+    val a1 = customManager.evaluateDiskConfig(callActive = false)
+    assertTrue(a1 is ConfigReloadController.Action.ApplyInitial)
+    if (posixSupported) {
+      val permsAfterRead = Files.getPosixFilePermissions(dirPath)
+      assertTrue(
+        "evaluateDiskConfig() must be strictly read-only and not chmod configDir",
+        permsAfterRead.contains(PosixFilePermission.GROUP_READ)
+      )
+    }
+
+    // Event filter checks: ignore directory ATTRIB & temp files, accept gateway.ini events.
+    assertFalse(GatewayConfigManager.shouldHandleObserverEvent(FileObserver.ATTRIB, null))
+    assertFalse(GatewayConfigManager.shouldHandleObserverEvent(FileObserver.CLOSE_WRITE, "gateway.ini.tmp"))
+    assertTrue(
+      GatewayConfigManager.shouldHandleObserverEvent(
+        FileObserver.MOVED_TO,
+        GatewayConfigManager.CONFIG_FILE_NAME
+      )
+    )
+    assertTrue(
+      GatewayConfigManager.shouldHandleObserverEvent(
+        FileObserver.CLOSE_WRITE,
+        GatewayConfigManager.CONFIG_FILE_NAME
+      )
+    )
+    assertTrue(
+      GatewayConfigManager.shouldHandleObserverEvent(
+        FileObserver.ATTRIB,
+        GatewayConfigManager.CONFIG_FILE_NAME
+      )
+    )
+
+    val reloadCount = AtomicInteger(0)
+    customManager.startWatching { reloadCount.incrementAndGet() }
+
+    // Directory ATTRIB events must never trigger a reload.
+    customManager.handleObserverEvent(FileObserver.ATTRIB, null)
+    customManager.handleObserverEvent(FileObserver.CLOSE_WRITE, "gateway.ini.tmp")
+    Shadows.shadowOf(Looper.getMainLooper()).idleFor(200L, TimeUnit.MILLISECONDS)
+    assertEquals(0, reloadCount.get())
+
+    // Atomic mv sequence (tmp write + MOVED_TO gateway.ini + ATTRIB gateway.ini) coalesces to 1 reload.
+    customManager.handleObserverEvent(FileObserver.CREATE, "gateway.ini.tmp")
+    customManager.handleObserverEvent(FileObserver.CLOSE_WRITE, "gateway.ini.tmp")
+    customManager.handleObserverEvent(FileObserver.MOVED_TO, GatewayConfigManager.CONFIG_FILE_NAME)
+    customManager.handleObserverEvent(FileObserver.ATTRIB, GatewayConfigManager.CONFIG_FILE_NAME)
+    Shadows.shadowOf(Looper.getMainLooper()).idleFor(200L, TimeUnit.MILLISECONDS)
+    assertEquals(1, reloadCount.get())
+
+    customManager.stopWatching()
   }
 }
