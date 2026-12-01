@@ -492,3 +492,26 @@
   - `gateway.apk` (`12 075 514` байт): SHA-256 `0163e1424d2c9488df123f05d50c61a83f08f896ae40139a12ce6902907b303d`
   - `gateway-magisk.zip` (`9 250 854` байт): SHA-256 `97043b37d7f0982786528ddaee6f3cafc243ba26791f50ea54189d5d90a9169e`
 - Физическая проверка полной тишины телефона на Poco X3 NFC (входящий/исходящий набор, КПВ, активный разговор, DTMF, call-waiting, сброс вызова) ожидает установки обновлённого `gateway-magisk.zip`.
+
+## 2026-12-01 — `F3`: Автоназначение Default Dialer при установке/загрузке Magisk и гарантированный запрос при запуске
+
+### Причины проблемы
+1. `magisk/service.sh` при установке/загрузке модуля выдавал runtime-разрешения и отключал `PermissionController`, но никогда не назначал `com.callagent.gateway` приложением для звонков по умолчанию (`ROLE_DIALER`).
+2. При автозагрузке `BootReceiver` запускал `MainActivity` с `boot_launch=true`: `onCreate()` делал `moveTaskToBack(true); return` без проверки Default Dialer. Когда пользователь позже открывал приложение (возврат к существующей `MainActivity` из launcher/Recents), вызывался только `onResume()`, где проверки Default Dialer не было вообще.
+3. При отключённом `PermissionController` системный `TelecomManager.ACTION_CHANGE_DEFAULT_DIALER` (`ChangeDefaultDialerDialog`) на Android 10–15 завершался с `RESULT_CANCELED` молча без исключения и без показа UI, при этом старый код выставлял `dialerPromptLaunched = true` и больше ничего не показывал.
+4. Параллельные вызовы `DefaultDialerHelper.ensureDefaultDialer()` из `BootReceiver`, `GatewayService` и `MainActivity` могли накладываться друг на друга (гонка `pm enable` vs `pm disable`/`killall`), а шаг 4 не использовал `cmd role set-bypassing-role-qualification true`, ограничивался 1 попыткой с `sleep 1` и таймаутом `8_000 ms`.
+
+### Исправления
+- `magisk/service.sh` *(по прямому согласованию пользователя)*: добавлена `set_default_dialer()` сразу после `pm grant` и в отложенном проходе `sleep 45` (динамический поиск отключённых `*permissioncontroller*`, `pm enable`, `cmd role set-bypassing-role-qualification true`, до 5 повторов `cmd role add-role-holder` + `cmd telecom set-default-dialer` + `settings put secure dialer_default_application` с проверкой `cmd telecom get-default-dialer`, возврат `bypassing=false`, повторное отключение/убийство `PermissionController` и подтверждение `appops RECORD_AUDIO allow`).
+- `DefaultDialerHelper.kt` + `GatewayService.kt` + `BootReceiver.kt` + `MainActivity.kt`: сериализация `synchronized(ensureLock)`, динамический поиск отключённых `*permissioncontroller*`, `set-bypassing-role-qualification true/false`, до 3 повторов и увеличение root-таймаута до `15_000 ms`.
+- `MainActivity.kt`: проверка роли Default Dialer в `onResume()` с учётом `bootLaunchBackgrounding` и сбросом `dialerPromptLaunched` в `onStop()`; видимый fallback `AlertDialog` (`showDefaultDialerFallbackDialog()`: «Сделать по умолчанию» / «Настройки» / «Позже») при `onActivityResult(REQ_DEFAULT_DIALER)` без полученной роли или при недоступности системных интентов; очистка диалога в `onDestroy()`.
+- Добавлено 5 регрессионных тестов (`DefaultDialerHelperTest` +2: `8/8`, `ServiceMainActivityTest` +3: `8/8`).
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`106` управляемых файлов, `5/5` Python-тестов, `2/2` Windows host CTest).
+- Docker `sh -n magisk/service.sh` — PASS (LF, UTF-8 без BOM).
+- Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `1m 1s`, **187/187** в 28 классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 новых предупреждений).
+- Docker `SKIP_INSTALL=1 ./build.sh release` — PASS (`BUILD SUCCESSFUL` за `47s`), пересобраны и верифицированы локальные артефакты (`zip testzip=None`, встроенный `Gateway.apk` побитно совпадает с `gateway.apk`, встроенный `service.sh` содержит `set_default_dialer`):
+  - `gateway.apk` (`12 075 514` байт): SHA-256 `acc31b73265bef7e0731de9035cbb1c423af5e9134adc0475eeef162b56b316e`
+  - `gateway-magisk.zip` (`9 253 198` байт): SHA-256 `55a220daa6971ae292b0a2afdeceb35a9be8e3858ce4a07e12fe7128096217f4`
+- Полевая проверка на Poco X3 NFC (свежая установка `gateway-magisk.zip` + перезагрузка и запуск без роли Default Dialer) ожидает установки обновлённого `gateway-magisk.zip`.

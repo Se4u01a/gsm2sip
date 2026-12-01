@@ -129,6 +129,55 @@ for PERM in \
         log -t "$TAG" "Skip (already granted or N/A): $PERM"
 done
 
+# ── Ensure gateway is the Default Dialer on boot/install ─
+# Without ROLE_DIALER, Telecom never binds GsmCallService so GSM calls cannot
+# reach the gateway. Because PermissionController may be disabled below for
+# cold-boot RECORD_AUDIO stability, briefly re-enable any disabled
+# PermissionController, grant ROLE_DIALER (with qualification bypass for
+# Android 12-15), then restore the disabled state and RECORD_AUDIO appops.
+set_default_dialer() {
+    _cur=$(cmd telecom get-default-dialer 2>/dev/null | tr -d '\r')
+    if [ "$_cur" = "$PKG" ]; then
+        log -t "$TAG" "Default dialer: already $PKG"
+        return 0
+    fi
+    _disabled_pc=$(pm list packages -d 2>/dev/null | grep -i permissioncontroller | sed 's/^package://' | tr '\n' ' ')
+    for _pc in $_disabled_pc; do
+        pm enable "$_pc" >/dev/null 2>&1
+    done
+    cmd role set-bypassing-role-qualification true >/dev/null 2>&1 || true
+    _ok=1
+    for _i in 1 2 3 4 5; do
+        [ -n "$_disabled_pc" ] && sleep 1
+        cmd role add-role-holder --user 0 android.app.role.DIALER "$PKG" >/dev/null 2>&1
+        cmd telecom set-default-dialer "$PKG" >/dev/null 2>&1
+        settings put secure dialer_default_application "$PKG" >/dev/null 2>&1
+        _cur=$(cmd telecom get-default-dialer 2>/dev/null | tr -d '\r')
+        if [ "$_cur" = "$PKG" ]; then
+            _ok=0
+            break
+        fi
+        [ -z "$_disabled_pc" ] && sleep 1
+    done
+    cmd role set-bypassing-role-qualification false >/dev/null 2>&1 || true
+    if [ "$(getprop ro.hardware 2>/dev/null)" != "exynos9820" ]; then
+        for _pc in $_disabled_pc; do
+            pm disable "$_pc" >/dev/null 2>&1
+            killall "$_pc" 2>/dev/null || true
+        done
+    fi
+    appops set --uid "$PKG" RECORD_AUDIO allow >/dev/null 2>&1
+    appops set "$PKG" RECORD_AUDIO allow >/dev/null 2>&1
+    if [ "$_ok" = "0" ]; then
+        log -t "$TAG" "Default dialer: set to $PKG"
+    else
+        log -t "$TAG" "Default dialer: FAILED (current=${_cur:-unknown})"
+    fi
+    return $_ok
+}
+
+set_default_dialer
+
 # ── No outgoing SMS rate limit ────────────────────────
 # SmsUsageMonitor stops an app that is not the default SMS app after 30
 # messages in 30 minutes and asks the user to confirm — a dialog nobody is
@@ -172,12 +221,12 @@ silence_messages() {
 
 silence_messages && log -t "$TAG" "Silenced notifications: $MSGS"
 
-# Again once the SMS role has settled.  POST_NOTIFICATIONS is granted to the
-# default SMS app *by the role*, and the role is re-evaluated during a package
-# scan — a fresh module install, for one — which put the permission straight
-# back after the first pass revoked it.
+# Again once roles have settled.  On a fresh module install or cold boot,
+# RoleService may re-evaluate roles (putting POST_NOTIFICATIONS back on the
+# SMS app or resetting ROLE_DIALER during package scan), so re-assert both.
 (
     sleep 45
+    set_default_dialer
     silence_messages && log -t "$TAG" "Silenced notifications (second pass): $MSGS"
 ) &
 ) &

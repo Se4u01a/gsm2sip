@@ -12,6 +12,7 @@ package com.callagent.gateway.service
 internal object DefaultDialerHelper {
 
   private val SAFE_PACKAGE_REGEX = Regex("""^[a-zA-Z0-9._]+$""")
+  private val ensureLock = Any()
 
   sealed class Outcome {
     object AlreadyHeld : Outcome()
@@ -28,21 +29,27 @@ internal object DefaultDialerHelper {
     }
     cmds += "telecom set-default-dialer $packageName 2>&1; settings put secure dialer_default_application $packageName 2>&1"
     if (sdkInt >= 29) {
-      // Android 12-15 (especially LineageOS where PermissionController lives in an APEX):
+      // Android 10-15 (especially LineageOS where PermissionController lives in an APEX):
       // magisk/service.sh falls back to `pm disable com.*permissioncontroller`, which stops
-      // RoleControllerService from answering `cmd role` / `cmd telecom`. If steps 1-3 all
-      // failed, briefly re-enable a disabled PermissionController to grant ROLE_DIALER,
-      // then immediately disable/kill it again and re-assert RECORD_AUDIO appops.
+      // RoleControllerService from answering `cmd role` / `cmd telecom`. Dynamically detect
+      // any disabled PermissionController package, briefly re-enable it, bypass role
+      // qualification while granting ROLE_DIALER (retrying up to 3x while RoleControllerService
+      // binds), then immediately re-disable/kill it and re-assert RECORD_AUDIO appops.
       cmds += buildString {
-        append("for pc in com.google.android.permissioncontroller com.android.permissioncontroller; do ")
-        append("if pm list packages -d \"${'$'}pc\" 2>/dev/null | grep -q \"${'$'}pc\"; then ")
-        append("pm enable \"${'$'}pc\" 2>&1; sleep 1; ")
+        append("DISABLED_PC=\$(pm list packages -d 2>/dev/null | grep -i permissioncontroller | sed 's/^package://' | tr '\n' ' '); ")
+        append("for pc in \$DISABLED_PC; do pm enable \"\$pc\" 2>&1; done; ")
+        append("cmd role set-bypassing-role-qualification true 2>/dev/null || true; ")
+        append("for i in 1 2 3; do ")
+        append("[ -n \"\$DISABLED_PC\" ] && sleep 1; ")
         append("cmd role add-role-holder --user 0 android.app.role.DIALER $packageName 2>&1; ")
         append("cmd telecom set-default-dialer $packageName 2>&1; ")
-        append("pm disable \"${'$'}pc\" 2>&1; killall \"${'$'}pc\" 2>/dev/null || true; ")
+        append("cmd telecom get-default-dialer 2>/dev/null | grep -q \"$packageName\" && break; ")
+        append("[ -z \"\$DISABLED_PC\" ] && break; ")
+        append("done; ")
+        append("cmd role set-bypassing-role-qualification false 2>/dev/null || true; ")
+        append("for pc in \$DISABLED_PC; do pm disable \"\$pc\" 2>&1; killall \"\$pc\" 2>/dev/null || true; done; ")
         append("appops set --uid $packageName RECORD_AUDIO allow 2>&1; ")
-        append("appops set $packageName RECORD_AUDIO allow 2>&1; ")
-        append("fi; done")
+        append("appops set $packageName RECORD_AUDIO allow 2>&1")
       }
     }
     return cmds
@@ -54,7 +61,7 @@ internal object DefaultDialerHelper {
     currentHolder: () -> String?,
     execRoot: (String) -> String,
     log: (String) -> Unit
-  ): Outcome {
+  ): Outcome = synchronized(ensureLock) {
     val initialHolder = currentHolder()
     if (initialHolder == packageName) {
       return Outcome.AlreadyHeld

@@ -3,6 +3,7 @@ package com.callagent.gateway
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.role.RoleManager
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -11,6 +12,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -46,8 +48,11 @@ class MainActivity : Activity() {
   private lateinit var tvPaths: TextView
 
   private var receiverRegistered: Boolean = false
+  private var bootLaunchBackgrounding: Boolean = false
   private var pendingDialerCheckAfterPerms: Boolean = false
   private var dialerPromptLaunched: Boolean = false
+  private var dialerPromptInFlight: Boolean = false
+  private var dialerFallbackDialog: AlertDialog? = null
   private val dialerAutoAttemptRunning = AtomicBoolean(false)
 
   private var lastBridgeState: String = "STARTING"
@@ -88,6 +93,7 @@ class MainActivity : Activity() {
     GatewayService.startFromConfig(this, bootLaunch = bootLaunch)
 
     if (bootLaunch) {
+      bootLaunchBackgrounding = true
       GatewayLog.i(TAG, "Boot launch completed; moving service Activity to background")
       moveTaskToBack(true)
       return
@@ -108,7 +114,13 @@ class MainActivity : Activity() {
     super.onNewIntent(intent)
     if (intent != null) setIntent(intent)
     val bootLaunch = intent?.getBooleanExtra(GatewayService.EXTRA_BOOT_LAUNCH, false) == true
-    if (!bootLaunch && !isDefaultDialer()) {
+    if (bootLaunch) {
+      bootLaunchBackgrounding = true
+      moveTaskToBack(true)
+      return
+    }
+    bootLaunchBackgrounding = false
+    if (!isDefaultDialer()) {
       dialerPromptLaunched = false
       if (!pendingDialerCheckAfterPerms) {
         ensureOrPromptDefaultDialer(forcePrompt = false)
@@ -134,6 +146,16 @@ class MainActivity : Activity() {
         action = GatewayService.ACTION_STATUS
       })
     }
+
+    // Covers returning interactively to an Activity that was originally created via
+    // boot_launch=true (which exited onCreate() early) or reopened from Recents.
+    if (!bootLaunchBackgrounding && !pendingDialerCheckAfterPerms && !dialerPromptLaunched && !dialerPromptInFlight) {
+      if (isDefaultDialer()) {
+        dismissDefaultDialerFallbackDialog()
+      } else {
+        ensureOrPromptDefaultDialer(forcePrompt = false)
+      }
+    }
   }
 
   override fun onPause() {
@@ -142,6 +164,21 @@ class MainActivity : Activity() {
       receiverRegistered = false
     }
     super.onPause()
+  }
+
+  override fun onStop() {
+    bootLaunchBackgrounding = false
+    // When the user leaves the Activity without granting default dialer and later
+    // reopens it, re-check and prompt again.
+    if (!dialerPromptInFlight && dialerFallbackDialog?.isShowing != true) {
+      dialerPromptLaunched = false
+    }
+    super.onStop()
+  }
+
+  override fun onDestroy() {
+    dismissDefaultDialerFallbackDialog()
+    super.onDestroy()
   }
 
   override fun onRequestPermissionsResult(
@@ -161,12 +198,21 @@ class MainActivity : Activity() {
   override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
     super.onActivityResult(requestCode, resultCode, data)
     if (requestCode == REQ_DEFAULT_DIALER) {
+      dialerPromptInFlight = false
       val held = isDefaultDialer()
       GatewayLog.i(
         TAG,
         "Default dialer prompt finished: resultCode=$resultCode, held=$held, current=${currentDefaultDialerPackage() ?: "none"}"
       )
       refreshStatusText()
+      if (held) {
+        dismissDefaultDialerFallbackDialog()
+      } else if (!isFinishing && !isDestroyed) {
+        // On Android 10-15 with PermissionController disabled/hidden by Magisk, system
+        // RoleManager / ChangeDefaultDialerDialog intents can silently return RESULT_CANCELED
+        // without showing any UI. Always surface a visible dialog so the user sees the requirement.
+        showDefaultDialerFallbackDialog()
+      }
     }
   }
 
@@ -196,7 +242,7 @@ class MainActivity : Activity() {
       setPadding(0, 0, 0, dp(12))
       setOnClickListener {
         if (!isDefaultDialer()) {
-          launchDefaultDialerPrompt()
+          ensureOrPromptDefaultDialer(forcePrompt = true)
         }
       }
     }
@@ -326,10 +372,13 @@ class MainActivity : Activity() {
    *     never need manual clicks (even before gateway.ini exists or when PermissionController
    *     is hidden/disabled).
    *  3. If root is unavailable or failed, necessarily launches the system default-dialer
-   *     prompt (RoleManager -> ACTION_CHANGE_DEFAULT_DIALER -> Default Apps settings).
+   *     prompt (RoleManager -> ACTION_CHANGE_DEFAULT_DIALER -> Default Apps settings)
+   *     and surfaces a visible AlertDialog if the system prompt cannot be shown or returns
+   *     without granting the role.
    */
   private fun ensureOrPromptDefaultDialer(forcePrompt: Boolean) {
     if (isDefaultDialer()) {
+      dismissDefaultDialerFallbackDialog()
       refreshStatusText()
       return
     }
@@ -347,6 +396,7 @@ class MainActivity : Activity() {
         outcome is DefaultDialerHelper.Outcome.SelfHealed ||
         isDefaultDialer()
       ) {
+        dismissDefaultDialerFallbackDialog()
         GatewayLog.i(TAG, "Default dialer active automatically ($outcome)")
         return@defaultDialerAutoResolver
       }
@@ -358,6 +408,7 @@ class MainActivity : Activity() {
   @Suppress("DEPRECATION")
   private fun launchDefaultDialerPrompt() {
     if (isDefaultDialer()) {
+      dismissDefaultDialerFallbackDialog()
       refreshStatusText()
       return
     }
@@ -368,11 +419,13 @@ class MainActivity : Activity() {
         val rm = getSystemService(Context.ROLE_SERVICE) as? RoleManager
         if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_DIALER) && !rm.isRoleHeld(RoleManager.ROLE_DIALER)) {
           val roleIntent = rm.createRequestRoleIntent(RoleManager.ROLE_DIALER)
+          dialerPromptInFlight = true
           startActivityForResult(roleIntent, REQ_DEFAULT_DIALER)
           GatewayLog.i(TAG, "Launched RoleManager ROLE_DIALER prompt")
           return
         }
       } catch (e: Exception) {
+        dialerPromptInFlight = false
         GatewayLog.w(TAG, "RoleManager prompt unavailable (${e.message}); trying TelecomManager fallback")
       }
     }
@@ -382,19 +435,67 @@ class MainActivity : Activity() {
       val telecomIntent = Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER).apply {
         putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, packageName)
       }
+      dialerPromptInFlight = true
       startActivityForResult(telecomIntent, REQ_DEFAULT_DIALER)
       GatewayLog.i(TAG, "Launched TelecomManager ACTION_CHANGE_DEFAULT_DIALER prompt")
       return
     } catch (e: Exception) {
-      GatewayLog.w(TAG, "TelecomManager dialer prompt unavailable (${e.message}); trying Default Apps settings")
+      dialerPromptInFlight = false
+      GatewayLog.w(TAG, "TelecomManager dialer prompt unavailable (${e.message}); showing dialog fallback")
     }
 
-    // 3. Last-resort fallback to Android Default Apps settings screen.
+    // 3. System dialogs unavailable (e.g. PermissionController hidden/disabled): show visible prompt.
+    showDefaultDialerFallbackDialog()
+  }
+
+  private fun showDefaultDialerFallbackDialog() {
+    if (isFinishing || isDestroyed || isDefaultDialer()) return
+    if (dialerFallbackDialog?.isShowing == true) return
+    val holder = currentDefaultDialerPackage() ?: "не назначено"
+    dialerFallbackDialog = AlertDialog.Builder(this)
+      .setTitle("Приложение для звонков по умолчанию")
+      .setMessage(
+        "gsm2sip сейчас не является приложением для звонков по умолчанию (текущее: $holder).\n\n" +
+          "Без этой роли Android Telecom не передаёт GSM-звонки в шлюз."
+      )
+      .setPositiveButton("Сделать по умолчанию") { dialog, _ ->
+        dialog.dismiss()
+        ensureOrPromptDefaultDialer(forcePrompt = true)
+      }
+      .setNeutralButton("Настройки") { dialog, _ ->
+        dialog.dismiss()
+        openDefaultAppsSettings()
+      }
+      .setNegativeButton("Позже") { dialog, _ ->
+        dialog.dismiss()
+      }
+      .setOnDismissListener {
+        dialerFallbackDialog = null
+      }
+      .show()
+  }
+
+  private fun dismissDefaultDialerFallbackDialog() {
+    runCatching { dialerFallbackDialog?.dismiss() }
+    dialerFallbackDialog = null
+  }
+
+  private fun openDefaultAppsSettings() {
     try {
       startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
       GatewayLog.i(TAG, "Opened Android Default Apps settings screen")
+      return
     } catch (e: Exception) {
-      GatewayLog.w(TAG, "Could not open any default-dialer UI (${e.message})")
+      GatewayLog.w(TAG, "Could not open Default Apps settings (${e.message}); trying app details")
+    }
+    try {
+      startActivity(
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+          data = Uri.fromParts("package", packageName, null)
+        }
+      )
+    } catch (e: Exception) {
+      GatewayLog.w(TAG, "Could not open application details settings (${e.message})")
     }
   }
 
@@ -420,7 +521,7 @@ class MainActivity : Activity() {
               packageName = pkg,
               sdkInt = Build.VERSION.SDK_INT,
               currentHolder = { tm.defaultDialerPackage },
-              execRoot = { cmd -> RootShell.execForOutput(cmd, 8_000L) },
+              execRoot = { cmd -> RootShell.execForOutput(cmd, 15_000L) },
               log = { msg -> GatewayLog.i(TAG, msg) }
             )
           }

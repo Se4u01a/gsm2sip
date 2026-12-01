@@ -134,7 +134,7 @@ class BootReceiver : BroadcastReceiver() {
             packageName = pkg,
             sdkInt = Build.VERSION.SDK_INT,
             currentHolder = { tm.defaultDialerPackage },
-            execRoot = { cmd -> RootShell.execForOutput(cmd, 8_000L) },
+            execRoot = { cmd -> RootShell.execForOutput(cmd, 15_000L) },
             log = { msg -> GatewayLog.i(TAG, msg) }
           )) {
             is DefaultDialerHelper.Outcome.AlreadyHeld ->

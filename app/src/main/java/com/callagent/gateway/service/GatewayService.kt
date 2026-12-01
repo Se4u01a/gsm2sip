@@ -447,7 +447,7 @@ class GatewayService : Service() {
                 packageName = packageName,
                 sdkInt = Build.VERSION.SDK_INT,
                 currentHolder = { tm.defaultDialerPackage },
-                execRoot = { cmd -> RootShell.execForOutput(cmd, 8_000L) },
+                execRoot = { cmd -> RootShell.execForOutput(cmd, 15_000L) },
                 log = { msg -> broadcastLog(msg) }
             )) {
                 is DefaultDialerHelper.Outcome.AlreadyHeld -> {

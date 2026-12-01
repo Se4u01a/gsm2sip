@@ -1,6 +1,8 @@
 package com.callagent.gateway.service
 
 import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -26,10 +28,12 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowAlertDialog
 
 /**
  * Verifies the minimal headless/read-only service MainActivity in `pjsip` flavor (TZ §4.4),
- * including automatic root default-dialer resolution and sequential fallback system prompt.
+ * including automatic root default-dialer resolution, interactive resume checks after boot launch,
+ * and guaranteed visible prompt when system RoleManager/Telecom dialogs fail silently.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [Build.VERSION_CODES.UPSIDE_DOWN_CAKE])
@@ -209,6 +213,112 @@ class ServiceMainActivityTest {
     assertNotNull("Expected immediate default-dialer prompt when root unavailable", launched)
     assertEquals(101, launched!!.requestCode)
     assertEquals(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER, launched.intent.action)
+
+    controller.pause().stop().destroy()
+  }
+
+  @Test
+  fun promptsDefaultDialerOnInteractiveResumeAfterBootLaunch() {
+    val app = RuntimeEnvironment.getApplication()
+    shadowOf(app).grantPermissions(*essentialPerms)
+    val tm = app.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+    setTestDefaultDialer(tm, "com.android.dialer")
+
+    var rootAttempts = 0
+    MainActivity.defaultDialerAutoResolver = { _, onDone ->
+      rootAttempts++
+      onDone(DefaultDialerHelper.Outcome.Failed("com.android.dialer"))
+    }
+
+    val bootIntent = Intent(app, MainActivity::class.java).apply {
+      putExtra(GatewayService.EXTRA_BOOT_LAUNCH, true)
+    }
+    val controller = Robolectric.buildActivity(MainActivity::class.java, bootIntent).create().start().resume()
+    val activity = controller.get()
+
+    // Boot launch moves task to background without showing any interactive dialer prompt.
+    assertEquals(0, rootAttempts)
+    assertNull(shadowOf(activity).nextStartedActivityForResult)
+
+    // Task moves to background, then user later opens the app interactively.
+    controller.pause().stop()
+    controller.start().resume()
+
+    assertEquals(1, rootAttempts)
+    val launched = shadowOf(activity).nextStartedActivityForResult
+    assertNotNull("Expected default-dialer prompt when reopened after boot_launch", launched)
+    assertEquals(101, launched!!.requestCode)
+    assertEquals(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER, launched.intent.action)
+
+    controller.pause().stop().destroy()
+  }
+
+  @Test
+  fun showsVisibleAlertDialogWhenSystemDialerPromptReturnsWithoutGrantingRole() {
+    val app = RuntimeEnvironment.getApplication()
+    shadowOf(app).grantPermissions(*essentialPerms)
+    val tm = app.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+    setTestDefaultDialer(tm, "com.android.dialer")
+
+    MainActivity.defaultDialerAutoResolver = { _, onDone ->
+      onDone(DefaultDialerHelper.Outcome.Failed("com.android.dialer"))
+    }
+
+    val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+    val activity = controller.get()
+
+    val launched = shadowOf(activity).nextStartedActivityForResult
+    assertNotNull(launched)
+    assertEquals(101, launched!!.requestCode)
+
+    // System dialog silently finishes with RESULT_CANCELED (e.g. PermissionController disabled).
+    shadowOf(activity).receiveResult(launched.intent, Activity.RESULT_CANCELED, null)
+
+    val dialog = ShadowAlertDialog.getLatestAlertDialog()
+    assertNotNull("Expected visible fallback AlertDialog when role is still not held", dialog)
+    assertTrue("Fallback AlertDialog must be showing", dialog!!.isShowing)
+    assertEquals(
+      "Сделать по умолчанию",
+      dialog.getButton(AlertDialog.BUTTON_POSITIVE).text.toString()
+    )
+
+    controller.pause().stop().destroy()
+  }
+
+  @Test
+  fun rechecksDefaultDialerWhenUserReopensActivityAfterLeavingWithoutGranting() {
+    val app = RuntimeEnvironment.getApplication()
+    shadowOf(app).grantPermissions(*essentialPerms)
+    val tm = app.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+    setTestDefaultDialer(tm, "com.android.dialer")
+
+    var rootAttempts = 0
+    MainActivity.defaultDialerAutoResolver = { _, onDone ->
+      rootAttempts++
+      onDone(DefaultDialerHelper.Outcome.Failed("com.android.dialer"))
+    }
+
+    val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+    val activity = controller.get()
+
+    val firstLaunch = shadowOf(activity).nextStartedActivityForResult
+    assertNotNull(firstLaunch)
+    assertEquals(1, rootAttempts)
+
+    shadowOf(activity).receiveResult(firstLaunch!!.intent, Activity.RESULT_CANCELED, null)
+    val dialog = ShadowAlertDialog.getLatestAlertDialog()
+    assertNotNull(dialog)
+    dialog!!.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+    shadowOf(Looper.getMainLooper()).idle()
+
+    // User leaves the app and opens it again later -> must re-check and prompt again.
+    controller.pause().stop()
+    controller.start().resume()
+
+    assertEquals(2, rootAttempts)
+    val secondLaunch = shadowOf(activity).nextStartedActivityForResult
+    assertNotNull("Expected default-dialer prompt on subsequent interactive reopen", secondLaunch)
+    assertEquals(101, secondLaunch!!.requestCode)
 
     controller.pause().stop().destroy()
   }
