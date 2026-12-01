@@ -389,9 +389,25 @@ class GatewayService : Service() {
         configManager = mgr
         mgr.ensureMigratedOnce()
         mgr.startWatching { handleIniReloadEvent(reason = "file-observer") }
+        val audioMgr = getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+        val silenceVoice = GsmCallManager.profile.silenceLocalAudio
+        if (audioMgr != null) {
+            DeviceSilenceHelper.silenceAudioStreams(
+                am = audioMgr,
+                silenceVoiceCall = silenceVoice,
+                log = { msg -> GatewayLog.w(TAG, msg) }
+            )
+        }
         thread(name = "notif-setup") {
             applyNotificationVisibility()
             silenceDefaultSmsApp()
+            DeviceSilenceHelper.applyDeviceSilence(
+                am = audioMgr,
+                silenceVoiceCall = silenceVoice,
+                execRoot = { cmd -> RootShell.exec(cmd, 8000) },
+                log = { msg -> GatewayLog.w(TAG, msg) }
+            )
+            GatewayLog.i(TAG, "Device silence policy applied (voiceCallMuted=$silenceVoice)")
         }
         GatewayLog.i(TAG, "GatewayService created (v${BuildConfig.VERSION_NAME}/${BuildConfig.SIP_STACK})")
     }
@@ -1137,6 +1153,9 @@ class GatewayService : Service() {
         )
         GsmCallManager.agentVolumeStep = cfg.audio.agentVolStep
         GsmCallManager.setProfileOverride(cfg.audio.profile)
+        (getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager)?.let { am ->
+            DeviceSilenceHelper.silenceAudioStreams(am, silenceVoiceCall = GsmCallManager.profile.silenceLocalAudio)
+        }
         sipRuntime?.setAudioDiagEnabled(cfg.audio.audioDiag)
         GsmCallManager.configuredSimNumbers = GsmCallManager.SimNumberLookup(
             fallbackOwnNumber = cfg.gsm.ownNumber,
@@ -1777,6 +1796,8 @@ class GatewayService : Service() {
             ).apply {
                 description = getString(R.string.channel_description)
                 setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
             }
         )
         runCatching { nm.deleteNotificationChannel(CHANNEL_ID) }

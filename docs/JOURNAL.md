@@ -469,3 +469,26 @@
   - `gateway.apk` (`12 071 418` байт): SHA-256 `8d7bf383bc9fc3919d060374e4572412654a3a3d855e71faaa53942e905618ba`
   - `gateway-magisk.zip` (`9 248 837` байт): SHA-256 `a451c97a84e895d4f5d43d8ea85b13885d8ac35c42f24374655187e4ce75f1ec`
 - Повторная полевая проверка на Poco X3 NFC + FreeSWITCH 1.10.12 (задержка `BYE`, разбивка `GsmAudioEngine stopped cleanly` и быстрый `Audio HAL TELEPHONY_TX ready` без перезапусков `RootShell`) ожидает установки обновлённого `gateway-magisk.zip`.
+## 2026-12-01 — `F2`: Аудит и устранение всех источников звука/писков/вибрации на телефоне-шлюзе
+
+### Найденные источники утечки звука во внешнюю среду
+1. `GsmCallManager.restoreAudio()` после каждого звонка размьючивал `STREAM_VOICE_CALL` и поднимал громкость до 67% — из-за этого на `onCallRemoved` громко звучал системный писк окончания вызова (`TONE_CALL_ENDED`), а на следующем исходящем звонке (`DIALING`/`CONNECTING` до `ACTIVE`) в динамик уходили гудки КПВ и «занято».
+2. `GsmCallManager.enforceVolumes()` в самом начале безусловно делал `ADJUST_UNMUTE` на `STREAM_VOICE_CALL` перед `if (profile.silenceLocalAudio) ADJUST_MUTE`, создавая короткий всплеск/щелчок динамика при каждом из 3–4 вызовов за звонок, и не понижал уровень `STREAM_VOICE_CALL` до минимума (и молча глотал `SecurityException`).
+3. `DeviceProfile.sm6150().mixerSetupCmd` содержал устаревший `tinymix 'Voice Rx Device Mute' 0 ...` (рудимент акустического захвата), открывавший динамик на первые ~200–500 мс звонка до выполнения `mixerCaptureCmd` (`Voice Rx Device Mute 1`), а `mixerIncallMusicCmd` не переподтверждал `Voice Rx Device Mute 1`.
+4. Локальные писки DTMF (`Call.playDtmfTone` → `STREAM_DTMF` при `dtmf_tone=1`), call-waiting писки, системные звуки Android (`STREAM_NOTIFICATION`, `STREAM_SYSTEM`, `STREAM_ALARM`, звуки блокировки/зарядки/нажатий) и вибрация (при `setStreamVolume(STREAM_RING, 0)` система переходила в `RINGER_MODE_VIBRATE`) не отключались.
+5. `GsmCallService` не перехватывал `onCallAudioStateChanged` при переключении `EARPIECE -> SPEAKER` (Android AudioPolicyService хранит громкость/мьют раздельно для каждого устройства вывода), а `onCallStateChanged(STATE_RINGING)` не глушил рингтон.
+
+### Исправления
+- Создан `DeviceSilenceHelper.kt` (`NON_CALL_SILENT_STREAMS = [RING, NOTIFICATION, SYSTEM, DTMF, ALARM]`, без `STREAM_MUSIC` — критично для `incall_music`), `silenceAudioStreams(...)` и пакетная root-команда `buildRootSilenceCommand(...)` (`dtmf_tone=0`, `sound_effects_enabled=0`, `lockscreen_sounds_enabled=0`, `charging_sounds_enabled=0`, отключение вибрации, `mode_ringer=0` + `cmd audio set-ringer-mode SILENT`, `cmd media_session volume --stream 1/2/4/5/8 --set 0`, без `--stream 3`).
+- `DeviceProfile.kt` (`sm6150()`): `Voice Rx Device Mute 1 4294967295 20` в `mixerSetupCmd` и `mixerIncallMusicCmd`.
+- `GsmCallManager.kt` + `GsmCallService.kt`: убран `ADJUST_UNMUTE` перед `ADJUST_MUTE`; добавлено глушение на `makeCall`, `onCallAdded`, всех состояниях `onCallStateChanged`, вторичном call-waiting и `onCallAudioStateChanged`; в `restoreStreamsAfterCall()` для `silenceLocalAudio = true` `STREAM_VOICE_CALL` остаётся замьюченным между звонками.
+- `GatewayService.kt`: применение `DeviceSilenceHelper` в `onCreate()` (in-process + root) и при смене `[audio].profile`; явные `setSound(null, null)` и `enableVibration(false)` на `NotificationChannel`.
+- Проверено, что `PjSipEngine` всегда использует `audDevManager().setNullDev()` и не открывает физические динамики.
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`106` управляемых файлов, `5/5` Python-тестов, `2/2` Windows host CTest).
+- Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `2m 1s`, **182/182** в 28 классах, вкл. `DeviceSilenceHelperTest=7`, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 новых предупреждений).
+- Docker `SKIP_INSTALL=1 ./build.sh release` — PASS (`BUILD SUCCESSFUL` за `50s`), пересобраны и верифицированы локальные артефакты (`zip testzip=None`, встроенный `Gateway.apk` совпадает с `gateway.apk`):
+  - `gateway.apk` (`12 075 514` байт): SHA-256 `0163e1424d2c9488df123f05d50c61a83f08f896ae40139a12ce6902907b303d`
+  - `gateway-magisk.zip` (`9 250 854` байт): SHA-256 `97043b37d7f0982786528ddaee6f3cafc243ba26791f50ea54189d5d90a9169e`
+- Физическая проверка полной тишины телефона на Poco X3 NFC (входящий/исходящий набор, КПВ, активный разговор, DTMF, call-waiting, сброс вызова) ожидает установки обновлённого `gateway-magisk.zip`.

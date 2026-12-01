@@ -1,6 +1,7 @@
 package com.callagent.gateway.gsm
 
 import android.telecom.Call
+import android.telecom.CallAudioState
 import android.telecom.InCallService
 import android.util.Log
 
@@ -29,6 +30,12 @@ class GsmCallService : InCallService() {
         Log.i(TAG, "Call removed")
         call.unregisterCallback(callCallback)
         GsmCallManager.onCallRemoved(call)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onCallAudioStateChanged(audioState: CallAudioState) {
+        super.onCallAudioStateChanged(audioState)
+        GsmCallManager.onCallAudioStateChanged(audioState, this)
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {

@@ -1002,12 +1002,10 @@ data class DeviceProfile(
         fun sm6150() = DeviceProfile(
             name = "SM6150/SM7150 (WCD9375)",
             mixerSetupCmd = buildString {
-                // The downlink has to stay audible on the speaker: capture on
-                // this device is acoustic (the HAL gives no in-call recording
-                // and no telephony-RX capture), so the microphone hearing the
-                // speaker is the only way the agent hears the caller at all.
-                // Muting it is why the agent ended up hearing just the room.
-                append("tinymix 'Voice Rx Device Mute' 0 4294967295 20 2>/dev/null; ")
+                // Digital downlink capture (VOICE_DOWNLINK) is active on SM6150
+                // and silenceLocalAudio=true, so mute the local speaker/earpiece
+                // voice RX path immediately at call activation to keep the handset silent.
+                append("tinymix 'Voice Rx Device Mute' 1 4294967295 20 2>/dev/null; ")
                 // Keep the uplink stream itself open — incall_music injects
                 // into it — but mute the *device* (microphone) leg of it.
                 // Without this the physical mic is mixed into the modem
@@ -1098,6 +1096,7 @@ data class DeviceProfile(
                 // established and the caller keeps hearing the room.  This
                 // command runs once playback is going, i.e. after the HAL has
                 // settled.
+                append("tinymix 'Voice Rx Device Mute' 1 4294967295 20 2>/dev/null; ")
                 append("tinymix 'Voice Tx Device Mute' 1 4294967295 20 2>/dev/null")
             },
             // VoiceMMode1 and VoiceMMode2 — VoiceMMode2 is the session

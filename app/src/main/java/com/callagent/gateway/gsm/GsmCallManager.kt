@@ -19,6 +19,7 @@ import android.telephony.TelephonyManager
 import android.util.Log
 import com.callagent.gateway.DeviceProfile
 import com.callagent.gateway.RootShell
+import com.callagent.gateway.service.DeviceSilenceHelper
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
@@ -132,6 +133,9 @@ object GsmCallManager {
 
     fun onCallAdded(call: Call, service: InCallService) {
         inCallService = service
+        // Keep the handset completely silent from the very first Telecom callback
+        // (covers incoming ringtones, call-waiting beeps, ringback/busy tones during DIALING).
+        silenceHandsetAudio(service, service = service, muteTelecom = true)
         val number = call.details?.handle?.schemeSpecificPart ?: "unknown"
         val existing = activeCall
         val hasLiveCall = existing != null && existing !== call && activeCallState != Call.STATE_DISCONNECTED
@@ -158,15 +162,6 @@ object GsmCallManager {
         when (call.state) {
             Call.STATE_RINGING -> {
                 Log.i(TAG, "Incoming GSM call from $number")
-                // Silence the ringtone immediately — this is a gateway device,
-                // not a user-facing phone.  The call will be auto-answered
-                // once the SIP leg is established.
-                try {
-                    val am = service.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                    am.setStreamVolume(AudioManager.STREAM_RING, 0, 0)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Ringer silence failed: ${e.message}")
-                }
                 listener?.onIncomingGsmCall(call, number)
             }
             Call.STATE_DIALING, Call.STATE_CONNECTING -> {
@@ -179,6 +174,40 @@ object GsmCallManager {
                 listener?.onGsmCallActive(call)
             }
         }
+    }
+
+    /**
+     * Re-assert handset stream muting whenever Telecom switches audio route
+     * (e.g. EARPIECE -> SPEAKER), because Android AudioPolicyService keeps
+     * independent stream volume/mute states per output device.
+     */
+    fun onCallAudioStateChanged(audioState: CallAudioState, service: InCallService) {
+        inCallService = service
+        if (activeCall == null) return
+        if (profile.silenceLocalAudio && !monitoring) {
+            silenceHandsetAudio(service, service = service, muteTelecom = !audioState.isMuted)
+        }
+    }
+
+    private fun silenceHandsetAudio(
+        context: Context?,
+        service: InCallService? = inCallService,
+        muteTelecom: Boolean = false
+    ) {
+        val silenceVoice = profile.silenceLocalAudio && !monitoring
+        if (muteTelecom && silenceVoice) {
+            try {
+                service?.setMuted(true)
+            } catch (e: Exception) {
+                Log.w(TAG, "Telecom setMuted failed: ${e.message}")
+            }
+        }
+        val am = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        DeviceSilenceHelper.silenceAudioStreams(
+            am = am,
+            silenceVoiceCall = silenceVoice,
+            log = { msg -> Log.w(TAG, msg) }
+        )
     }
 
     /** The call already reported as ended, so it is reported exactly once.
@@ -267,6 +296,7 @@ object GsmCallManager {
 
         when (state) {
             Call.STATE_RINGING -> {
+                silenceHandsetAudio(inCallService, service = inCallService, muteTelecom = true)
                 // Handle calls that arrive as STATE_NEW in onCallAdded and
                 // transition to RINGING via the callback.  Without this,
                 // the orchestrator never learns about the incoming call.
@@ -274,12 +304,20 @@ object GsmCallManager {
                 Log.i(TAG, "GSM call ringing: $number (via state change)")
                 listener?.onIncomingGsmCall(call, number)
             }
+            Call.STATE_DIALING, Call.STATE_CONNECTING -> {
+                silenceHandsetAudio(inCallService, service = inCallService, muteTelecom = true)
+            }
             Call.STATE_ACTIVE -> {
                 Log.i(TAG, "GSM call active")
                 configureAudioBridge()
                 listener?.onGsmCallActive(call)
             }
+            Call.STATE_DISCONNECTING -> {
+                // Keep speaker muted so Telecom's disconnect/busy tones stay silent.
+                silenceHandsetAudio(inCallService, service = inCallService, muteTelecom = false)
+            }
             Call.STATE_DISCONNECTED -> {
+                silenceHandsetAudio(inCallService, service = inCallService, muteTelecom = false)
                 lastDisconnectCause = try {
                     call.details?.disconnectCause
                 } catch (e: Exception) {
@@ -465,6 +503,8 @@ object GsmCallManager {
             Log.e(TAG, "Refusing to placeCall for MMI/USSD dial string: $destination")
             return false
         }
+        // Pre-silence handset streams before Telecom dials so ringback/busy/DTMF tones never leak.
+        silenceHandsetAudio(context, service = inCallService, muteTelecom = false)
         Log.i(TAG, "Making GSM call to $destination (outbound CID=${outboundCid ?: "none"})")
         val uri = Uri.fromParts("tel", destination, null)
         val telecom = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
@@ -1018,22 +1058,11 @@ object GsmCallManager {
      *  Called multiple times: immediately, after delayed route change,
      *  and from RtpSession as a secondary safeguard. */
     fun enforceVolumes(am: AudioManager) {
-        // Clear any stale ADJUST_MUTE flag from a previous call.
-        // CRITICAL: Do NOT use ADJUST_MUTE on STREAM_VOICE_CALL — on
-        // MSM8930 it kills the incall_music injection path, preventing
-        // the agent's audio from reaching the GSM caller.  Speaker
-        // silencing is handled by muteVoiceRx() at the ALSA mixer level.
-        try {
-            am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_UNMUTE, 0)
-        } catch (_: SecurityException) {}
-
         if (profile.silenceLocalAudio && monitoring) {
             // SNOOP on: the call itself is what plays on the speaker — unmute
-            // and raise the voice stream (the caller), and RtpSession's monitor
-            // track adds the agent on the same stream.  The microphone stays
-            // muted, so the room is never sent to either side.  Re-applied by
-            // every enforceVolumes() call while snooping, so the call-setup
-            // and 3-s safety passes cannot silence it again.
+            // and raise the voice stream (the caller), and monitor track adds
+            // the agent on the same stream.  The microphone stays muted.
+            DeviceSilenceHelper.silenceAudioStreams(am, silenceVoiceCall = false)
             try {
                 am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_UNMUTE, 0)
                 val max = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
@@ -1045,20 +1074,39 @@ object GsmCallManager {
         }
 
         if (profile.silenceLocalAudio) {
-            // Digital bridge: silence the handset itself.  Done through
-            // AudioManager because it goes via the HAL, unlike the ALSA voice
-            // mutes which the HAL overwrites when it programs the call path.
-            try {
-                am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_MUTE, 0)
-            } catch (_: SecurityException) {}
+            // Digital bridge: silence the handset itself WITHOUT ever issuing a
+            // preceding ADJUST_UNMUTE on STREAM_VOICE_CALL (which caused brief
+            // speaker bursts/clicks on each enforceVolumes() pass). Also keeps
+            // STREAM_DTMF/RING/NOTIFICATION/SYSTEM/ALARM muted while leaving
+            // STREAM_MUSIC untouched for incall_music injection.
+            DeviceSilenceHelper.silenceAudioStreams(
+                am = am,
+                silenceVoiceCall = true,
+                log = { msg -> Log.w(TAG, msg) }
+            )
             try {
                 am.isMicrophoneMute = true
             } catch (e: Exception) {
                 Log.w(TAG, "Mic mute failed: ${e.message}")
             }
-            appLog("Local audio silenced: speaker muted, mic muted (digital only)")
+            val vcVol = runCatching { am.getStreamVolume(AudioManager.STREAM_VOICE_CALL) }.getOrDefault(-1)
+            val vcMuted = runCatching { am.isStreamMute(AudioManager.STREAM_VOICE_CALL) }.getOrDefault(false)
+            val dtmfVol = runCatching { am.getStreamVolume(AudioManager.STREAM_DTMF) }.getOrDefault(-1)
+            appLog("Local audio silenced: speaker muted (voice=$vcVol(m=$vcMuted), dtmf=$dtmfVol), mic muted (digital only)")
             return
         }
+
+        // Keep non-call system/ring/DTMF streams silent on non-digital profiles too.
+        DeviceSilenceHelper.silenceAudioStreams(am, silenceVoiceCall = false)
+
+        // Clear any stale ADJUST_MUTE flag from a previous call.
+        // CRITICAL: Do NOT use ADJUST_MUTE on STREAM_VOICE_CALL — on
+        // MSM8930 it kills the incall_music injection path, preventing
+        // the agent's audio from reaching the GSM caller.  Speaker
+        // silencing is handled by muteVoiceRx() at the ALSA mixer level.
+        try {
+            am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_UNMUTE, 0)
+        } catch (_: SecurityException) {}
 
         // Voice call volume: controls caller's voice on speaker.
         // MSM8930: minimum (1) — speaker silenced by muteVoiceRx via tinymix.
@@ -1107,20 +1155,37 @@ object GsmCallManager {
                     // the next ordinary call on this phone has a live earpiece.
                     for (p in profile.halCallParamsRestore) am.setParameters(p)
 
-                    // Unmute voice call stream and restore volume for normal phone use
-                    try {
-                        try { am.isMicrophoneMute = false } catch (_: Exception) {}
-                        am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_UNMUTE, 0)
-                    } catch (_: SecurityException) {}
-                    try {
-                        val maxVc = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
-                        am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, (maxVc * 2 / 3).coerceAtLeast(1), 0)
-                    } catch (_: SecurityException) {}
-                    Log.i(TAG, "Audio restored: earpiece, VoiceRx unmuted, echoRef=SLIM_RX, incall_music=false")
+                    restoreStreamsAfterCall(am)
                 }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to restore audio: ${e.message}")
+        }
+    }
+
+    internal fun restoreStreamsAfterCall(am: AudioManager) {
+        if (profile.silenceLocalAudio) {
+            // Dedicated digital gateway: keep STREAM_VOICE_CALL and system/DTMF
+            // streams muted between calls so Telecom's call-ended beep and the next
+            // call's ringback/busy tones never leak through earpiece or speaker.
+            DeviceSilenceHelper.silenceAudioStreams(
+                am = am,
+                silenceVoiceCall = true,
+                log = { msg -> Log.w(TAG, msg) }
+            )
+            Log.i(TAG, "Audio restored: earpiece, local speaker kept muted (digital gateway), incall_music=false")
+        } else {
+            // Unmute voice call stream and restore volume for non-digital profiles
+            try {
+                try { am.isMicrophoneMute = false } catch (_: Exception) {}
+                am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_UNMUTE, 0)
+            } catch (_: SecurityException) {}
+            try {
+                val maxVc = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, (maxVc * 2 / 3).coerceAtLeast(1), 0)
+            } catch (_: SecurityException) {}
+            DeviceSilenceHelper.silenceAudioStreams(am, silenceVoiceCall = false)
+            Log.i(TAG, "Audio restored: earpiece, VoiceRx unmuted, echoRef=SLIM_RX, incall_music=false")
         }
     }
 
