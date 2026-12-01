@@ -13,14 +13,17 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.telecom.TelecomManager
 import android.util.TypedValue
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.callagent.gateway.service.DefaultDialerHelper
 import com.callagent.gateway.service.GatewayConfigManager
 import com.callagent.gateway.service.GatewayLog
 import com.callagent.gateway.service.GatewayService
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Minimal headless / read-only service Activity for `pjsip` flavor (TZ §4.4).
@@ -43,6 +46,18 @@ class MainActivity : Activity() {
   private lateinit var tvPaths: TextView
 
   private var receiverRegistered: Boolean = false
+  private var pendingDialerCheckAfterPerms: Boolean = false
+  private var dialerPromptLaunched: Boolean = false
+  private val dialerAutoAttemptRunning = AtomicBoolean(false)
+
+  private var lastBridgeState: String = "STARTING"
+  private var lastInfo: String = "Querying GatewayService..."
+  private var lastRegistered: Boolean = false
+  private var lastConfigState: String = "LOADING"
+  private var lastConfigError: String = ""
+  private var lastConfigPath: String = ""
+  private var lastLogsDir: String = ""
+  private var lastStackName: String = "pjsip-2.18"
 
   private val statusReceiver = object : BroadcastReceiver() {
     override fun onReceive(context: Context?, intent: Intent?) {
@@ -78,8 +93,27 @@ class MainActivity : Activity() {
       return
     }
 
-    requestEssentialPermissionsIfMissing()
-    requestDefaultDialerRoleSafely()
+    // Never stack two system permission/role dialogs in one onCreate() transaction:
+    // on Android 12-15 the ROLE_DIALER prompt gets dropped when launched simultaneously
+    // with requestPermissions(). If permissions are missing, prompt for default dialer
+    // right after onRequestPermissionsResult().
+    if (requestEssentialPermissionsIfMissing()) {
+      pendingDialerCheckAfterPerms = true
+    } else {
+      ensureOrPromptDefaultDialer(forcePrompt = false)
+    }
+  }
+
+  override fun onNewIntent(intent: Intent?) {
+    super.onNewIntent(intent)
+    if (intent != null) setIntent(intent)
+    val bootLaunch = intent?.getBooleanExtra(GatewayService.EXTRA_BOOT_LAUNCH, false) == true
+    if (!bootLaunch && !isDefaultDialer()) {
+      dialerPromptLaunched = false
+      if (!pendingDialerCheckAfterPerms) {
+        ensureOrPromptDefaultDialer(forcePrompt = false)
+      }
+    }
   }
 
   @SuppressLint("UnspecifiedRegisterReceiverFlag")
@@ -94,6 +128,7 @@ class MainActivity : Activity() {
       }
       receiverRegistered = true
     }
+    refreshStatusText()
     runCatching {
       startService(Intent(this, GatewayService::class.java).apply {
         action = GatewayService.ACTION_STATUS
@@ -107,6 +142,32 @@ class MainActivity : Activity() {
       receiverRegistered = false
     }
     super.onPause()
+  }
+
+  override fun onRequestPermissionsResult(
+    requestCode: Int,
+    permissions: Array<out String>,
+    grantResults: IntArray
+  ) {
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    if (requestCode == REQ_PERMS && pendingDialerCheckAfterPerms) {
+      pendingDialerCheckAfterPerms = false
+      ensureOrPromptDefaultDialer(forcePrompt = false)
+    }
+  }
+
+  @Deprecated("Uses Activity.onActivityResult to stay free of AndroidX AppCompat overhead")
+  @Suppress("DEPRECATION")
+  override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    super.onActivityResult(requestCode, resultCode, data)
+    if (requestCode == REQ_DEFAULT_DIALER) {
+      val held = isDefaultDialer()
+      GatewayLog.i(
+        TAG,
+        "Default dialer prompt finished: resultCode=$resultCode, held=$held, current=${currentDefaultDialerPackage() ?: "none"}"
+      )
+      refreshStatusText()
+    }
   }
 
   private fun buildReadOnlyView() {
@@ -133,6 +194,11 @@ class MainActivity : Activity() {
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
       typeface = Typeface.MONOSPACE
       setPadding(0, 0, 0, dp(12))
+      setOnClickListener {
+        if (!isDefaultDialer()) {
+          launchDefaultDialerPrompt()
+        }
+      }
     }
 
     tvConfig = TextView(this).apply {
@@ -177,30 +243,50 @@ class MainActivity : Activity() {
     logsDir: String,
     stackName: String
   ) {
-    val regLabel = if (registered) "REGISTERED" else "NOT REGISTERED"
+    lastBridgeState = bridgeState
+    lastInfo = info
+    lastRegistered = registered
+    lastConfigState = configState
+    lastConfigError = configError
+    lastConfigPath = configPath
+    lastLogsDir = logsDir
+    lastStackName = stackName
+    refreshStatusText()
+  }
+
+  private fun refreshStatusText() {
+    if (!::tvStatus.isInitialized) return
+    val regLabel = if (lastRegistered) "REGISTERED" else "NOT REGISTERED"
+    val holder = currentDefaultDialerPackage()
+    val dialerLabel = if (holder == packageName) {
+      "YES"
+    } else {
+      "NO (current: ${holder ?: "none"} — tap to set)"
+    }
     tvStatus.text = buildString {
-      append("Stack:        ").append(stackName).append('\n')
-      append("Bridge state: ").append(bridgeState).append('\n')
+      append("Stack:        ").append(lastStackName).append('\n')
+      append("Bridge state: ").append(lastBridgeState).append('\n')
       append("SIP status:   ").append(regLabel).append('\n')
-      if (info.isNotBlank()) {
-        append("Detail:       ").append(info)
+      append("Default dialer: ").append(dialerLabel)
+      if (lastInfo.isNotBlank()) {
+        append('\n').append("Detail:       ").append(lastInfo)
       }
     }
     tvConfig.text = buildString {
-      append("Config state: ").append(configState)
-      if (configError.isNotBlank()) {
-        append("\nConfig error: ").append(configError)
+      append("Config state: ").append(lastConfigState)
+      if (lastConfigError.isNotBlank()) {
+        append("\nConfig error: ").append(lastConfigError)
       }
     }
     tvPaths.text = buildString {
-      append("INI file (0600):\n  ").append(configPath).append("\n\n")
-      append("Rotating logs (0600):\n  ").append(logsDir.ifBlank { "<init>" }).append("\n\n")
+      append("INI file (0600):\n  ").append(lastConfigPath).append("\n\n")
+      append("Rotating logs (0600):\n  ").append(lastLogsDir.ifBlank { "<init>" }).append("\n\n")
       append("Read-only service Activity (headless mode).\n")
       append("Edit gateway.ini via tools/push-config.sh for atomic reload.")
     }
   }
 
-  private fun requestEssentialPermissionsIfMissing() {
+  private fun requestEssentialPermissionsIfMissing(): Boolean {
     val perms = mutableListOf(
       Manifest.permission.RECORD_AUDIO,
       Manifest.permission.READ_PHONE_STATE,
@@ -218,26 +304,97 @@ class MainActivity : Activity() {
       checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
     }
     if (missing.isNotEmpty()) {
-      runCatching {
+      return runCatching {
         requestPermissions(missing.toTypedArray(), REQ_PERMS)
+        true
+      }.getOrDefault(false)
+    }
+    return false
+  }
+
+  private fun currentDefaultDialerPackage(): String? =
+    runCatching {
+      (getSystemService(Context.TELECOM_SERVICE) as? TelecomManager)?.defaultDialerPackage
+    }.getOrNull()
+
+  private fun isDefaultDialer(): Boolean = currentDefaultDialerPackage() == packageName
+
+  /**
+   * Ensures the gateway holds the default-dialer role on interactive launch:
+   *  1. If already held, updates status and returns.
+   *  2. Attempts automatic root self-heal in the background so rooted Magisk gateways
+   *     never need manual clicks (even before gateway.ini exists or when PermissionController
+   *     is hidden/disabled).
+   *  3. If root is unavailable or failed, necessarily launches the system default-dialer
+   *     prompt (RoleManager -> ACTION_CHANGE_DEFAULT_DIALER -> Default Apps settings).
+   */
+  private fun ensureOrPromptDefaultDialer(forcePrompt: Boolean) {
+    if (isDefaultDialer()) {
+      refreshStatusText()
+      return
+    }
+    if (!forcePrompt && dialerPromptLaunched) {
+      refreshStatusText()
+      return
+    }
+    if (!dialerAutoAttemptRunning.compareAndSet(false, true)) return
+
+    defaultDialerAutoResolver(this) { outcome ->
+      dialerAutoAttemptRunning.set(false)
+      if (isFinishing || isDestroyed) return@defaultDialerAutoResolver
+      refreshStatusText()
+      if (outcome is DefaultDialerHelper.Outcome.AlreadyHeld ||
+        outcome is DefaultDialerHelper.Outcome.SelfHealed ||
+        isDefaultDialer()
+      ) {
+        GatewayLog.i(TAG, "Default dialer active automatically ($outcome)")
+        return@defaultDialerAutoResolver
       }
+      dialerPromptLaunched = true
+      launchDefaultDialerPrompt()
     }
   }
 
-  private fun requestDefaultDialerRoleSafely() {
-    val tm = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager ?: return
-    if (packageName == tm.defaultDialerPackage) return
-    try {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        val rm = getSystemService(Context.ROLE_SERVICE) as? RoleManager ?: return
-        if (rm.isRoleAvailable(RoleManager.ROLE_DIALER) && !rm.isRoleHeld(RoleManager.ROLE_DIALER)) {
-          @Suppress("DEPRECATION")
-          startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_DIALER), REQ_DEFAULT_DIALER)
+  @Suppress("DEPRECATION")
+  private fun launchDefaultDialerPrompt() {
+    if (isDefaultDialer()) {
+      refreshStatusText()
+      return
+    }
+
+    // 1. Android 10+ canonical RoleManager prompt.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      try {
+        val rm = getSystemService(Context.ROLE_SERVICE) as? RoleManager
+        if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_DIALER) && !rm.isRoleHeld(RoleManager.ROLE_DIALER)) {
+          val roleIntent = rm.createRequestRoleIntent(RoleManager.ROLE_DIALER)
+          startActivityForResult(roleIntent, REQ_DEFAULT_DIALER)
+          GatewayLog.i(TAG, "Launched RoleManager ROLE_DIALER prompt")
+          return
         }
+      } catch (e: Exception) {
+        GatewayLog.w(TAG, "RoleManager prompt unavailable (${e.message}); trying TelecomManager fallback")
       }
+    }
+
+    // 2. TelecomManager fallback (required on API 26-28 and fallback when RoleManager fails).
+    try {
+      val telecomIntent = Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER).apply {
+        putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, packageName)
+      }
+      startActivityForResult(telecomIntent, REQ_DEFAULT_DIALER)
+      GatewayLog.i(TAG, "Launched TelecomManager ACTION_CHANGE_DEFAULT_DIALER prompt")
+      return
     } catch (e: Exception) {
-      // Magisk hides PermissionController on Qualcomm builds; GatewayService self-heals via root.
-      GatewayLog.w(TAG, "Default dialer prompt unavailable (${e.message}); service will self-heal via root")
+      GatewayLog.w(TAG, "TelecomManager dialer prompt unavailable (${e.message}); trying Default Apps settings")
+    }
+
+    // 3. Last-resort fallback to Android Default Apps settings screen.
+    try {
+      startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
+      GatewayLog.i(TAG, "Opened Android Default Apps settings screen")
+    } catch (e: Exception) {
+      GatewayLog.w(TAG, "Could not open any default-dialer UI (${e.message})")
     }
   }
 
@@ -248,5 +405,36 @@ class MainActivity : Activity() {
     private const val TAG = "ServiceMainActivity"
     private const val REQ_PERMS = 100
     private const val REQ_DEFAULT_DIALER = 101
+
+    internal val DEFAULT_ROOT_DIALER_RESOLVER:
+        (MainActivity, (DefaultDialerHelper.Outcome) -> Unit) -> Unit = { activity, onDone ->
+      val appCtx = activity.applicationContext ?: activity
+      val pkg = activity.packageName
+      Thread({
+        val outcome = try {
+          val tm = appCtx.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+          if (tm == null) {
+            DefaultDialerHelper.Outcome.Failed(null)
+          } else {
+            DefaultDialerHelper.ensureDefaultDialer(
+              packageName = pkg,
+              sdkInt = Build.VERSION.SDK_INT,
+              currentHolder = { tm.defaultDialerPackage },
+              execRoot = { cmd -> RootShell.execForOutput(cmd, 8_000L) },
+              log = { msg -> GatewayLog.i(TAG, msg) }
+            )
+          }
+        } catch (e: Exception) {
+          GatewayLog.w(TAG, "Automatic root default-dialer attempt failed: ${e.message}")
+          DefaultDialerHelper.Outcome.Failed(null)
+        }
+        activity.runOnUiThread { onDone(outcome) }
+      }, "dialer-auto").start()
+    }
+
+    /** Test seam to control automatic root default-dialer resolution deterministically. */
+    @Volatile
+    internal var defaultDialerAutoResolver:
+        (MainActivity, (DefaultDialerHelper.Outcome) -> Unit) -> Unit = DEFAULT_ROOT_DIALER_RESOLVER
   }
 }

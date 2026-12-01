@@ -404,6 +404,26 @@ class GatewayService : Service() {
      * app looks perfectly healthy.  Checked at every bring-up so the log
      * carries the answer without anyone having to go looking for it.
      */
+    private val defaultDialerEnsuring = AtomicBoolean(false)
+
+    private fun ensureDefaultDialerAsync(reason: String) {
+        val current = runCatching {
+            (getSystemService(Context.TELECOM_SERVICE) as? android.telecom.TelecomManager)?.defaultDialerPackage
+        }.getOrNull()
+        if (current == packageName) return
+        if (!defaultDialerEnsuring.compareAndSet(false, true)) return
+        thread(name = "dialer-role") {
+            try {
+                GatewayLog.i(TAG, "Ensuring default dialer role ($reason; current=${current ?: "none"})")
+                if (checkDefaultDialer()) {
+                    broadcastCurrentStatus()
+                }
+            } finally {
+                defaultDialerEnsuring.set(false)
+            }
+        }
+    }
+
     private fun checkDefaultDialer(): Boolean {
         return try {
             val tm = getSystemService(Context.TELECOM_SERVICE) as android.telecom.TelecomManager
@@ -1141,6 +1161,9 @@ class GatewayService : Service() {
         outgoingDurationSec = totals.outDurationSec
         currentCallStart = 0L
         currentAttemptStart = 0L
+
+        // Self-heal default dialer immediately on service start (even while waiting for gateway.ini).
+        ensureDefaultDialerAsync("service-start")
 
         val mgr = configManager ?: GatewayConfigManager(this).also {
             configManager = it
@@ -1924,6 +1947,11 @@ class GatewayService : Service() {
             putExtra("config_path", configManager?.configPath ?: GatewayConfigManager.defaultConfigPath(this@GatewayService))
             putExtra("logs_dir", GatewayLog.logsDirPath)
             putExtra("stack_name", sipRuntime?.stackName ?: "pjsip-2.18")
+            val dialerPkg = runCatching {
+                (getSystemService(Context.TELECOM_SERVICE) as? android.telecom.TelecomManager)?.defaultDialerPackage
+            }.getOrNull()
+            putExtra("default_dialer", dialerPkg == packageName)
+            putExtra("default_dialer_pkg", dialerPkg ?: "")
         }
         sendBroadcast(intent)
     }

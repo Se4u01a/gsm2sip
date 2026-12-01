@@ -92,6 +92,32 @@ class DefaultDialerHelperTest {
   }
 
   @Test
+  fun temporarilyReEnablesDisabledPermissionControllerAndRestoresAppOpsOnApi29Plus() {
+    var holder: String? = "com.android.dialer"
+    val executed = mutableListOf<String>()
+    val outcome = DefaultDialerHelper.ensureDefaultDialer(
+      packageName = pkg,
+      sdkInt = 35,
+      currentHolder = { holder },
+      execRoot = { cmd ->
+        executed += cmd
+        if (cmd.contains("pm list packages -d")) {
+          holder = pkg
+        }
+        ""
+      },
+      log = {}
+    )
+    assertTrue(outcome is DefaultDialerHelper.Outcome.SelfHealed)
+    assertEquals(4, executed.size)
+    val fallbackCmd = executed[3]
+    assertTrue(fallbackCmd.contains("pm enable"))
+    assertTrue(fallbackCmd.contains("cmd role add-role-holder --user 0 android.app.role.DIALER $pkg"))
+    assertTrue(fallbackCmd.contains("pm disable"))
+    assertTrue(fallbackCmd.contains("appops set --uid $pkg RECORD_AUDIO allow"))
+  }
+
+  @Test
   fun returnsFailedGracefullyWhenRootThrows() {
     val outcome = DefaultDialerHelper.ensureDefaultDialer(
       packageName = pkg,

@@ -414,3 +414,25 @@
 - Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `1m 56s`, `165/165` в 27 классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped).
 - Верификация `gateway.apk` и `gateway-magisk.zip` (Docker): `versionCode='458'`, `versionName='1.5.0-rc.1'`, `sdkVersion=26`, `targetSdkVersion=34`, `debuggable=false`, `extractNativeLibs=false`, `zipalign -c 4` OK, `apksigner verify` (APK Signature Scheme v2) OK, `lib/arm64-v8a/{libpjsua2.so,libc++_shared.so}`, `dexdump` `0` legacy-классов, `unzip -tq gateway-magisk.zip` OK, SHA-256 встроенного `Gateway.apk` совпадает с `gateway.apk`.
 - Полевая приёмка `5.2` на физическом Poco X3 NFC + FreeSWITCH 1.10.12 остаётся `TODO` и должна выполняться на данном `v1.5.0-rc.1` перед выпуском финального `v1.5.0`.
+
+## 2026-12-01 — Автоназначение и гарантированный запрос роли Default Dialer при установке/запуске
+
+### Причины проблемы
+1. `GatewayService.checkDefaultDialer()` вызывался только внутри `initSipClient()` — на свежей установке без `gateway.ini` (или при `WAITING_FOR_CONFIG`/`autoconnect=false`) root self-heal вообще не запускался.
+2. В `MainActivity.onCreate()` синхронно вызывались `requestPermissions()` и `RoleManager.createRequestRoleIntent(ROLE_DIALER)` в одной транзакции: на Android 12–15 второй системный диалог проглатывался поверх диалога разрешений; кроме того, отсутствовали fallback на `TelecomManager.ACTION_CHANGE_DEFAULT_DIALER` и `Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS`.
+3. `BootReceiver.earlyPermissionSetup()` (запускаемый на `BOOT_COMPLETED` и `MY_PACKAGE_REPLACED`) выдавал `RECORD_AUDIO`, но не выставлял роль Default Dialer.
+4. На Android 12–15 с `pm disable com.*permissioncontroller` (fallback в `magisk/service.sh`) `cmd role`/`cmd telecom` не могли достучаться до `RoleControllerService`.
+
+### Исправления
+- `DefaultDialerHelper.kt`: добавлен 4-й fallback-шаг (только если шаги 1–3 не помогли на API ≥ 29): временное включение отключённого `PermissionController` → `cmd role add-role-holder` + `cmd telecom set-default-dialer` → немедленное отключение, `killall` и восстановление `RECORD_AUDIO allow`.
+- `GatewayService.kt`: добавлен `ensureDefaultDialerAsync("service-start")` в начале `startGatewayFromIni()` (до ветвления на `WaitForValidConfig`), а `STATUS_ACTION` дополнен `default_dialer` / `default_dialer_pkg`.
+- `BootReceiver.kt`: в `earlyPermissionSetup()` добавлен вызов `DefaultDialerHelper.ensureDefaultDialer(...)`.
+- `MainActivity.kt`: устранена гонка двух диалогов (при нехватке разрешений запрос Default Dialer запускается в `onRequestPermissionsResult()`), сначала выполняется автоматический root self-heal, а при его отказе/отсутствии root обязательно запускается системный диалог (`RoleManager` → `ACTION_CHANGE_DEFAULT_DIALER` → `ACTION_MANAGE_DEFAULT_APPS_SETTINGS`); на экране добавлена строка `Default dialer: YES/NO` (с повторным открытием диалога по тапу, без добавления `Button`/`EditText`).
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`104` файла, `5/5` Python, `2/2` Windows CTest).
+- Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `1m`, **169/169** в 27 классах: `DefaultDialerHelperTest=6`, `ServiceMainActivityTest=5`, 0 предупреждений в новом коде/тестах).
+- Пересобраны и верифицированы локальные артефакты (`extractNativeLibs=false`, `zipalign`, `apksigner v2`, `unzip -tq`):
+  - `gateway.apk` (`12M`): SHA-256 `de62894be40f488adb4b105e12f04124e7876a43726b1ad7acced8deaa780f62`
+  - `gateway-magisk.zip` (`8.9M`): SHA-256 `deb1eb0188857d46dfd17a402cab046a2ad4bf7b60608434dd50452f26707fe4`
+- Полевая проверка на реальном Poco X3 NFC (с Magisk и на чистой установке APK) ожидает прогона на устройстве.
