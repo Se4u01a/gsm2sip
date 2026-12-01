@@ -1318,6 +1318,66 @@ class PjCallOrchestratorTest {
     }
   }
 
+  @Test
+  fun preWarmsRecordAudioAppOpsDuringGsmDialingBeforeCallAnswers() {
+    val context = RuntimeEnvironment.getApplication()
+    context.getSharedPreferences("gateway", Context.MODE_PRIVATE).edit()
+      .putBoolean("stage1_sip_only", false).commit()
+
+    val engine = TestEngine()
+    val appOpsCalls = AtomicInteger(0)
+    val appOpsWarmed = CountDownLatch(1)
+    val audioStarted = CountDownLatch(1)
+
+    val bridge = PjCallOrchestrator(
+      context = context,
+      sipEngine = engine,
+      audioMode = Stage1AudioMode.GSM_BRIDGE,
+      audioSessionFactory = { rate, gen, statProvider ->
+        FakeAudioSession(
+          portRateHz = rate,
+          generation = gen,
+          streamStatProvider = statProvider,
+          onStartHook = { audioStarted.countDown() }
+        )
+      },
+      ensureAppOps = {
+        appOpsCalls.incrementAndGet()
+        appOpsWarmed.countDown()
+      },
+      audioStopSettleDelayMsProvider = { 0L },
+      gsmDialer = { _, _, _ -> true },
+      gsmAnswerer = {},
+      gsmRejecter = {},
+      gsmHanger = {},
+      gsmWatchdogIntervalMs = 0L,
+      rtpWatchdogIntervalMs = 0L
+    )
+
+    val handle = SipCallHandle(9, 90)
+    val gsmCall = fakeCallWithState(Call.STATE_ACTIVE)
+
+    bridge.start()
+    try {
+      bridge.onIncomingCall(SipIncomingInvite(handle, "", "", "+79991234567", null))
+
+      // Pre-warm MUST run while GSM is still dialing (before STATE_ACTIVE / 200 OK).
+      assertTrue("ensureAppOps was not pre-warmed during GSM_DIALING", appOpsWarmed.await(2, TimeUnit.SECONDS))
+      assertEquals(BridgeState.GSM_DIALING, bridge.bridgeState)
+      assertEquals(1, appOpsCalls.get())
+
+      // Answering and bridging the same call generation must NOT invoke ensureAppOps a second time.
+      bridge.onGsmCallActive(gsmCall)
+      bridge.onCallMediaActive(handle, 2, "PCMA", 8000)
+      bridge.onCallProgress(handle, SipCallProgressState.CONFIRMED, 200, "OK")
+
+      assertTrue("GsmAudioSession did not start", audioStarted.await(2, TimeUnit.SECONDS))
+      assertEquals(1, appOpsCalls.get())
+    } finally {
+      bridge.stop()
+    }
+  }
+
   private class AsyncStopFakeAudioSession(
     val portRateHz: Int,
     val generation: Int,

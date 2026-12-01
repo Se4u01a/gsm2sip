@@ -298,6 +298,16 @@ data class DeviceProfile(
     /** Delay (ms) after speaker route change before mixer setup. */
     val routeChangeDelayMs: Long,
 
+    /** Run critical [mixerSetupCmd] immediately on call activation instead of waiting
+     *  [routeChangeDelayMs], while still scheduling a delayed volume-enforcement pass
+     *  after [routeChangeDelayMs].
+     *
+     *  Safe on digital-capture profiles (SM6150) where [mixerSetupCmd] configures
+     *  VOC_REC_DL/Voc Rec Config before AudioRecord opens and [mixerCaptureCmd] /
+     *  [mixerIncallMusicCmd] re-assert route-sensitive voice mutes afterwards.
+     *  Cuts ~500 ms off start-of-call uplink capture latency. */
+    val immediateMixerSetup: Boolean = false,
+
     /** Delay (ms) before opening AudioRecord/AudioTrack after call activation.
      *
      * Some Qualcomm builds destroy and recreate an AudioTrack while the
@@ -1192,6 +1202,7 @@ data class DeviceProfile(
             playbackBufferMs = 100,
             playbackFadeIn = false,
             routeChangeDelayMs = 500,
+            immediateMixerSetup = true,
             audioRouteSettleDelayMs = 500,
             audioStopSettleDelayMs = 18_000,
             appopsPropagationMs = 300,

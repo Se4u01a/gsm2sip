@@ -1,8 +1,14 @@
 package com.callagent.gateway.pjsip.audio
 
+import android.Manifest
+import android.app.AppOpsManager
 import android.app.Application
+import android.content.Context
+import android.os.Process
 import com.callagent.gateway.DeviceProfile
+import com.callagent.gateway.gsm.GsmCallManager
 import com.callagent.gateway.pjsip.PjSipNativeBridge
+import com.callagent.gateway.rtp.CaptureSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -10,6 +16,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
@@ -21,11 +28,18 @@ import java.util.concurrent.atomic.AtomicInteger
 @Config(sdk = [28], manifest = Config.NONE, application = Application::class)
 class GsmAudioEngineLifecycleTest {
 
-  private class NoOpFramePipe(
+  private class CountingFramePipe(
     override val sampleRateHz: Int = 8000,
-    override val generation: Int = 1
+    override val generation: Int = 1,
+    private val firstUplinkLatch: CountDownLatch? = null
   ) : AudioFramePipe {
-    override fun pushUplink(directBuf: ByteBuffer, byteCount: Int): Boolean = true
+    val uplinkPushes = AtomicInteger(0)
+
+    override fun pushUplink(directBuf: ByteBuffer, byteCount: Int): Boolean {
+      uplinkPushes.incrementAndGet()
+      firstUplinkLatch?.countDown()
+      return true
+    }
 
     override fun popDownlink(directBuf: ByteBuffer, byteCount: Int): PjSipNativeBridge.DownlinkPopResult =
       PjSipNativeBridge.DownlinkPopResult(gotAudio = false, wasEmpty = true)
@@ -36,13 +50,72 @@ class GsmAudioEngineLifecycleTest {
     }
   }
 
+  private class FakeCaptureSource(
+    override val name: String = "FAKE_VOICE_DOWNLINK",
+    private val blockAfterFirstFrame: Boolean = false
+  ) : CaptureSource {
+    val started = AtomicBoolean(false)
+    val closed = AtomicBoolean(false)
+    val released = AtomicBoolean(false)
+    val readCount = AtomicInteger(0)
+    private val closeLatch = CountDownLatch(1)
+
+    override fun start(): Boolean {
+      started.set(true)
+      return !closed.get()
+    }
+
+    override fun read(buf: ByteArray): Int {
+      if (closed.get()) return -1
+      val idx = readCount.incrementAndGet()
+      if (idx == 1 || !blockAfterFirstFrame) {
+        // Non-zero 16-bit PCM sample so rawCapRMS > 0.
+        var i = 0
+        while (i + 1 < buf.size) {
+          buf[i] = 0x34
+          buf[i + 1] = 0x12
+          i += 2
+        }
+        if (!blockAfterFirstFrame) {
+          try {
+            closeLatch.await(5, TimeUnit.MILLISECONDS)
+          } catch (_: InterruptedException) {
+            return -1
+          }
+        }
+        return if (closed.get()) -1 else buf.size
+      }
+      try {
+        closeLatch.await(5, TimeUnit.SECONDS)
+      } catch (_: InterruptedException) {
+      }
+      return -1
+    }
+
+    override fun close() {
+      closed.set(true)
+      closeLatch.countDown()
+    }
+
+    override fun release() {
+      close()
+      released.set(true)
+    }
+  }
+
   private fun testProfile(): DeviceProfile =
     DeviceProfile.generic().copy(
+      mixerSetupCmd = "",
+      mixerCaptureCmd = "",
+      mixerIncallMusicCmd = "",
       incallMusicParam = "",
+      halCallActiveVsids = emptyList(),
       halCallParams = emptyList(),
       halCallParamsRestore = emptyList(),
       audioRouteSettleDelayMs = 0L,
-      audioStopSettleDelayMs = 0L
+      audioStopSettleDelayMs = 0L,
+      playbackLeaksIntoCapture = false,
+      noiseGateThreshold = 0
     )
 
   @Test
@@ -59,7 +132,7 @@ class GsmAudioEngineLifecycleTest {
 
     val engine = GsmAudioEngine(
       context = context,
-      pipe = NoOpFramePipe(),
+      pipe = CountingFramePipe(),
       profile = testProfile(),
       initAudioOverride = {
         initEntered.countDown()
@@ -132,7 +205,7 @@ class GsmAudioEngineLifecycleTest {
 
     val engine = GsmAudioEngine(
       context = context,
-      pipe = NoOpFramePipe(),
+      pipe = CountingFramePipe(),
       profile = testProfile(),
       initAudioOverride = {
         initCalled.set(true)
@@ -152,5 +225,142 @@ class GsmAudioEngineLifecycleTest {
     assertFalse(engine.start())
     assertFalse("start() after stop() must not call initAudio()", initCalled.get())
     assertEquals(1, stoppedCount.get())
+  }
+
+  @Test
+  fun earlyCaptureStreamsFramesBeforeRouteSettleAndPlaybackInitFinish() {
+    val context = RuntimeEnvironment.getApplication()
+    val firstUplinkLatch = CountDownLatch(1)
+    val pipe = CountingFramePipe(firstUplinkLatch = firstUplinkLatch)
+    val fakeCapture = FakeCaptureSource()
+    val captureRanBeforePlayback = AtomicBoolean(false)
+    val settleWaitQuery = AtomicInteger(0)
+    val stoppedLatch = CountDownLatch(1)
+    val stoppedCount = AtomicInteger(0)
+
+    val sm6150Like = testProfile().copy(
+      primeCaptureBeforePlayback = true,
+      audioRouteSettleDelayMs = 500L
+    )
+
+    val engine = GsmAudioEngine(
+      context = context,
+      pipe = pipe,
+      profile = sm6150Like,
+      openCaptureOverride = { fakeCapture to 8000 },
+      routeSettleDelayProvider = { requested ->
+        assertEquals(500L, requested)
+        settleWaitQuery.incrementAndGet()
+        40L
+      },
+      mixerSetupAwaitProvider = { GsmCallManager.MixerSetupWaitResult.COMPLETED },
+      initPlaybackOverride = {
+        // GSM-Capt MUST already be running and pushing live PCM frames BEFORE AudioTrack creation finishes!
+        val gotFrameBeforePlayback = firstUplinkLatch.await(2, TimeUnit.SECONDS)
+        captureRanBeforePlayback.set(gotFrameBeforePlayback && pipe.uplinkPushes.get() > 0)
+        true
+      }
+    )
+    engine.listener = object : GsmAudioEngine.Listener {
+      override fun onAudioStopped() {
+        stoppedCount.incrementAndGet()
+        stoppedLatch.countDown()
+      }
+    }
+
+    assertTrue("Engine failed to start", engine.start())
+    assertTrue("GSM-Capt did not push uplink frames before initPlayback finished", captureRanBeforePlayback.get())
+    assertEquals("Remaining route-settle delay must still be queried before AudioTrack", 1, settleWaitQuery.get())
+
+    engine.stop()
+    assertTrue("onAudioStopped did not fire", stoppedLatch.await(3, TimeUnit.SECONDS))
+    assertTrue("Early capture source was not closed", fakeCapture.closed.get())
+    assertTrue("Early capture source was not released", fakeCapture.released.get())
+    assertEquals(1, stoppedCount.get())
+  }
+
+  @Test
+  fun stopDuringPlaybackInitAfterEarlyCaptureReleasesCaptureBeforeNotifyingStopped() {
+    val context = RuntimeEnvironment.getApplication()
+    val firstUplinkLatch = CountDownLatch(1)
+    val pipe = CountingFramePipe(firstUplinkLatch = firstUplinkLatch)
+    val fakeCapture = FakeCaptureSource(blockAfterFirstFrame = true)
+    val playbackEntered = CountDownLatch(1)
+    val releasePlayback = CountDownLatch(1)
+    val cleanupDone = AtomicBoolean(false)
+    val stoppedBeforeRelease = AtomicBoolean(false)
+    val stoppedCount = AtomicInteger(0)
+    val stoppedLatch = CountDownLatch(1)
+
+    val sm6150Like = testProfile().copy(
+      primeCaptureBeforePlayback = true,
+      audioRouteSettleDelayMs = 0L
+    )
+
+    val engine = GsmAudioEngine(
+      context = context,
+      pipe = pipe,
+      profile = sm6150Like,
+      openCaptureOverride = { fakeCapture to 8000 },
+      initPlaybackOverride = {
+        playbackEntered.countDown()
+        try {
+          releasePlayback.await(3, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+        }
+        false
+      },
+      teardownCleanupHook = {
+        cleanupDone.set(true)
+      }
+    )
+    engine.listener = object : GsmAudioEngine.Listener {
+      override fun onAudioStopped() {
+        if (!fakeCapture.released.get() || !cleanupDone.get()) {
+          stoppedBeforeRelease.set(true)
+        }
+        stoppedCount.incrementAndGet()
+        stoppedLatch.countDown()
+      }
+    }
+
+    val starter = Thread({ engine.start() }, "Test-EarlyCap-Start")
+    starter.start()
+    assertTrue("Early GSM-Capt did not push first frame", firstUplinkLatch.await(2, TimeUnit.SECONDS))
+    assertTrue("initPlaybackOverride did not start", playbackEntered.await(2, TimeUnit.SECONDS))
+
+    // Call stop() concurrently while initAudio() is blocked in playback init and GSM-Capt is live.
+    engine.stop()
+    engine.stop()
+    releasePlayback.countDown()
+
+    assertTrue("onAudioStopped did not fire", stoppedLatch.await(3, TimeUnit.SECONDS))
+    starter.join(2_000L)
+
+    assertTrue("Early capture must be closed on stop during init", fakeCapture.closed.get())
+    assertTrue("Early capture must be released before onAudioStopped", fakeCapture.released.get())
+    assertFalse("onAudioStopped fired before capture release and teardown hook completed", stoppedBeforeRelease.get())
+    assertEquals(1, stoppedCount.get())
+  }
+
+  @Test
+  fun isRecordAudioAllowedInProcessReflectsPermissionAndAppOpsState() {
+    val app = RuntimeEnvironment.getApplication()
+    val shadowApp = Shadows.shadowOf(app)
+    val appOps = app.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+    val shadowAppOps = Shadows.shadowOf(appOps)
+
+    // Without RECORD_AUDIO permission -> false (must fall back to RootShell grant).
+    shadowApp.denyPermissions(Manifest.permission.RECORD_AUDIO)
+    assertFalse(GsmAudioEngine.isRecordAudioAllowedInProcess(app))
+
+    // With permission granted AND AppOps MODE_ALLOWED -> true (zero su fork fast-path).
+    shadowApp.grantPermissions(Manifest.permission.RECORD_AUDIO)
+    shadowAppOps.setMode(AppOpsManager.OPSTR_RECORD_AUDIO, Process.myUid(), app.packageName, AppOpsManager.MODE_ALLOWED)
+    assertTrue(GsmAudioEngine.isRecordAudioAllowedInProcess(app))
+
+    // With permission granted BUT AppOps revoked (MODE_IGNORED) -> false (triggers RootShell repair).
+    shadowAppOps.setMode(AppOpsManager.OPSTR_RECORD_AUDIO, Process.myUid(), app.packageName, AppOpsManager.MODE_IGNORED)
+    assertFalse(GsmAudioEngine.isRecordAudioAllowedInProcess(app))
   }
 }

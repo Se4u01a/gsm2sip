@@ -145,6 +145,9 @@ class PjCallOrchestrator(
 
   private val callGeneration = AtomicLong(0L)
   private val audioDrainGeneration = AtomicLong(0L)
+
+  @Volatile
+  private var appOpsWarmedForGen: Long = -1L
   private val mediaReadiness = CallMediaReadinessTracker()
   private val rtpMonitor = RtpInactivityMonitor(rtpInactivityTimeoutMs)
   private val dtmfTracker = DtmfTimestampTracker(
@@ -824,6 +827,25 @@ class PjCallOrchestrator(
 
   // ── GSM audio lifecycle & Qualcomm HAL drain ────────────────────────
 
+  private fun preWarmAudioAppOps(gen: Long) {
+    if (audioMode != Stage1AudioMode.GSM_BRIDGE) return
+    try {
+      audioLifecycleExecutor.execute {
+        if (stopped.get() || callGeneration.get() != gen || appOpsWarmedForGen == gen) {
+          return@execute
+        }
+        try {
+          ensureAppOps()
+          appOpsWarmedForGen = gen
+        } catch (e: Exception) {
+          Log.w(TAG, "preWarmAudioAppOps warning: ${e.message}")
+        }
+      }
+    } catch (_: RejectedExecutionException) {
+      // Orchestrator shutting down.
+    }
+  }
+
   private fun startGsmAudioForBridgedCall(gen: Long, sipHandle: SipCallHandle, portRateHz: Int) {
     val normalizedRate = if (portRateHz == 8000) 8000 else 16000
     val drainGen = audioDrainGeneration.incrementAndGet()
@@ -862,10 +884,13 @@ class PjCallOrchestrator(
           session.stop()
           return@execute
         }
-        try {
-          ensureAppOps()
-        } catch (e: Exception) {
-          Log.w(TAG, "ensureAppOps warning: ${e.message}")
+        if (appOpsWarmedForGen != gen) {
+          try {
+            ensureAppOps()
+            appOpsWarmedForGen = gen
+          } catch (e: Exception) {
+            Log.w(TAG, "ensureAppOps warning: ${e.message}")
+          }
         }
         if (stopped.get() || callGeneration.get() != gen) {
           session.stop()
@@ -979,6 +1004,7 @@ class PjCallOrchestrator(
     rtpMonitor.reset()
     dtmfTracker.reset()
     setState(BridgeState.GSM_RINGING, "GSM call from $number")
+    preWarmAudioAppOps(gen)
     ensureGsmStateWatchdog(gen)
 
     placeInboundSipLeg(currentIncomingCaller, call, gen)
@@ -996,6 +1022,7 @@ class PjCallOrchestrator(
       return
     }
     activePendingDial = PendingOutgoingDial(destination = destination, placedAtMs = nowMsProvider())
+    preWarmAudioAppOps(gen)
 
     scheduleForGeneration(gen, gsmDialTimeoutMs) {
       if (bridgeState == BridgeState.GSM_DIALING) {
@@ -1018,6 +1045,7 @@ class PjCallOrchestrator(
       tearDown("Failed to place GSM call to $number")
     } else {
       activePendingDial = PendingOutgoingDial(destination = number, placedAtMs = nowMsProvider())
+      preWarmAudioAppOps(gen)
       scheduleForGeneration(gen, gsmDialTimeoutMs) {
         if (bridgeState == BridgeState.GSM_DIALING) {
           tearDown("GSM dial timeout (${gsmDialTimeoutMs / 1000}s)")

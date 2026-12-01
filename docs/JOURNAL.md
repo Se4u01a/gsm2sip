@@ -257,3 +257,35 @@
   - `testPjsipDebugUnitTest`: **119/119** (`PjCallOrchestratorTest=21`, `PjSipEngineSupportTest=6`, `GsmAudioEngineLifecycleTest=2`, `MixerCommandSerializerTest=4`, `NetworkRecoveryTrackerTest=5`, `RtpInactivityMonitorTest=8`, `SipHeaderParserTest=7`, `CallMediaReadinessTrackerTest=4`, и др.);
   - `testLegacyDebugUnitTest`: **69/69**;
   - собраны `app-pjsip-debug.apk` и `app-legacy-debug.apk`.
+
+## 2026-12-01 — 3.3: Устранение ~0.9 с тишины в начале разговора на SM6150 (`7fe362e5.pcap`)
+
+### Диагностика
+По дампу исходящего вызова SIP → GSM (`7fe362e5-67b5-1240-42a1-c6c5217529b5.pcap`, `PCMA/8000`, `172.16.10.113:5160 ↔ 192.168.105.92:5062`) и логам `gsmae.log` установлена точная причина потери первой ~1 с разговора в записи:
+- После `200 OK` (`11.3215 s`) и `ACK` (`11.322 s`) телефон отправил 43 подряд RTP-пакета (`pkt#00..42`, `+14.9 ms .. +854.4 ms` = **`~874 ms`**) с абсолютно чистыми цифровыми нулями (`0x0000` -> A-law `0xd5`, `uniq=1`, `rms=8`) — очередь uplink в `GsmAudioPort` пустовала, пока запускался `GsmAudioEngine`.
+- Первый живой кадр `VOICE_DOWNLINK` (`uniq=2`, шумовая полка ±1 LSB) появился только на `pkt#43` (`+874.1 ms`), после чего пошла речь (`pkt#60`, `+1215.5 ms`).
+- В эти `~874 ms` входили 4 последовательных задержки на критическом пути захвата:
+  1. Синхронный `su`-вызов `ensureRecordAudioAppOps()` (`~100–250 ms`) уже после `200 OK`/`ACK`.
+  2. Отложенный на `routeChangeDelayMs = 500 ms` запуск `applyCriticalMixerSetup()` (`Voc Rec Config 2`, `VOC_REC_DL = 1`) в `GsmCallManager.configureAudioBridge()`.
+  3. Полный `Thread.sleep(500 ms)` (`audioRouteSettleDelayMs`) в `GsmAudioEngine.initAudio()` с нуля от момента входа в `initAudio()`, а не от времени `configureAudioBridge()`.
+  4. Ожидание завершения `initPlaybackTrack()` (`enableIncallMusic()` + `AudioTrack.Builder` + `routePlaybackToTelephonyTx()`, `~150 ms`) до запуска потока `GSM-Capt`.
+
+### Принятые решения и изменения
+- **`DeviceProfile.kt`:** добавлен флаг `immediateMixerSetup: Boolean = false`, включён (`true`) в профиле `sm6150()`.
+- **`GsmCallManager.kt`:**
+  - фиксируется `audioBridgeConfiguredAtNs` при входе в `configureAudioBridge()` (сбрасывается в `restoreAudio()`) и добавлен `remainingRouteSettleDelayMs(settleDelayMs)` / `computeRemainingRouteSettleDelayMs(...)`;
+  - в `MixerCommandSerializer` добавлен `scheduleDelayedCallCommand(expectedGen, delayMs, action)` (с защитой по поколению и отменой в `scheduleSetup`/`scheduleRestore`, не блокирующий `awaitSetup`);
+  - при `immediateMixerSetup == true` критичная настройка микшера (`applyCriticalMixerSetup`) запускается немедленно (`delayMs = 0`), а повторное `enforceVolumes(am)` после переключения маршрута Telecom планируется отдельно через `routeChangeDelayMs` (`500 ms`).
+- **`GsmAudioEngine.kt`:**
+  - добавлена быстрая in-process проверка `isRecordAudioAllowedInProcess(context)` (`checkSelfPermission(RECORD_AUDIO)` + `AppOpsManager.unsafeCheckOpNoThrow/checkOpNoThrow == MODE_ALLOWED`) в `ensureRecordAudioAppOps(context, forceRootProbe = false)` — 0 мс и без `su`-форка, когда права уже выданы (в `reAssertAppOps()` на ретраях и 3-секундном проходе сохраняется `forceRootProbe = true`);
+  - на профилях с `primeCaptureBeforePlayback = true` (SM6150) поток `GSM-Capt` запускается **немедленно** после `AudioRecord.startRecording()` — до ожидания остатка `audioRouteSettleDelayMs` и создания `AudioTrack` (`initPlaybackTrack`), при этом сам `AudioTrack` по-прежнему защищён полными 500 мс от момента `configureAudioBridge()`;
+  - выделен общий `releaseWorkersAndResources()`, используемый и в `cleanupPartialInit()`, и в `GSM-Stop`, чтобы ранний `GSM-Capt` гарантированно завершался и освобождал `CaptureSource` до `onAudioStopped()`;
+  - добавлен 1-строчный `INFO`-лог стартовых таймингов (`GsmAudioEngine init timing: ok=... mixerWait=...ms captureReady=...ms settleWait=...ms total=...ms earlyCapt=...`).
+- **`PjCallOrchestrator.kt`:** добавлен асинхронный прогрев `preWarmAudioAppOps(gen)` на `audioLifecycleExecutor` при входе в `GSM_DIALING` / `GSM_RINGING` (с флагом `appOpsWarmedForGen`, исключающим повторный вызов в `startGsmAudioForBridgedCall`).
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`INVARIANTS OK (76 files checked)`, Windows host CTest `2/2`).
+- Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `1m 28s`, 0 новых предупреждений):
+  - `testPjsipDebugUnitTest`: **125/125** (`MixerCommandSerializerTest=6`, `GsmAudioEngineLifecycleTest=5`, `PjCallOrchestratorTest=22`, и все остальные);
+  - `testLegacyDebugUnitTest`: **71/71**;
+  - собраны свежие `app-pjsip-debug.apk` и `app-legacy-debug.apk`.

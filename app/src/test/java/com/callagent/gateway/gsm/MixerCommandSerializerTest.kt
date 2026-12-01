@@ -144,4 +144,66 @@ class MixerCommandSerializerTest {
       serializer.shutdown()
     }
   }
+
+  @Test
+  fun delayedCallCommandDoesNotBlockImmediateSetupAndIsCanceledOnRestore() {
+    val serializer = GsmCallManager.MixerCommandSerializer("TestMixer-5")
+    val delayedPassRan = CountDownLatch(1)
+    val canceledPassRan = AtomicBoolean(false)
+    val restoreDone = CountDownLatch(1)
+    try {
+      val gen1 = serializer.scheduleSetup(
+        delayMs = 0L,
+        setupRequired = true,
+        setupAction = { true }
+      )
+      serializer.scheduleDelayedCallCommand(gen1, delayMs = 60L) {
+        delayedPassRan.countDown()
+      }
+
+      // Immediate setup must unblock awaitSetup() without waiting for the delayed volume pass.
+      assertEquals(GsmCallManager.MixerSetupWaitResult.COMPLETED, serializer.awaitSetup(timeoutMs = 1_000L))
+      assertTrue(
+        "Delayed post-route pass did not execute while call remained active",
+        delayedPassRan.await(1, TimeUnit.SECONDS)
+      )
+
+      // On the next call, restoreAudio() before delay expires must cancel the pending pass.
+      val gen2 = serializer.scheduleSetup(
+        delayMs = 0L,
+        setupRequired = true,
+        setupAction = { true }
+      )
+      serializer.scheduleDelayedCallCommand(gen2, delayMs = 200L) {
+        canceledPassRan.set(true)
+      }
+      assertEquals(GsmCallManager.MixerSetupWaitResult.COMPLETED, serializer.awaitSetup(timeoutMs = 1_000L))
+      serializer.scheduleRestore {
+        restoreDone.countDown()
+      }
+      assertTrue(restoreDone.await(1, TimeUnit.SECONDS))
+      Thread.sleep(260L)
+      assertFalse("Delayed post-route pass must be canceled by scheduleRestore()", canceledPassRan.get())
+    } finally {
+      serializer.shutdown()
+    }
+  }
+
+  @Test
+  fun remainingRouteSettleDelaySubtractsElapsedTimeAndHandlesEdgeCases() {
+    val baseNs = 10_000_000_000L
+    // Disabled settle delay -> always 0.
+    assertEquals(0L, GsmCallManager.computeRemainingRouteSettleDelayMs(0L, baseNs, baseNs))
+    // Unconfigured timestamp -> conservatively returns full settleDelayMs.
+    assertEquals(500L, GsmCallManager.computeRemainingRouteSettleDelayMs(500L, 0L, baseNs))
+    // Zero elapsed -> full settleDelayMs.
+    assertEquals(500L, GsmCallManager.computeRemainingRouteSettleDelayMs(500L, baseNs, baseNs))
+    // 220 ms elapsed -> 280 ms remaining.
+    assertEquals(280L, GsmCallManager.computeRemainingRouteSettleDelayMs(500L, baseNs, baseNs + 220_000_000L))
+    // Exact boundary / past settle window -> 0 ms remaining.
+    assertEquals(0L, GsmCallManager.computeRemainingRouteSettleDelayMs(500L, baseNs, baseNs + 500_000_000L))
+    assertEquals(0L, GsmCallManager.computeRemainingRouteSettleDelayMs(500L, baseNs, baseNs + 900_000_000L))
+    // Negative delta (unexpected clock skew) -> conservatively returns full settleDelayMs.
+    assertEquals(500L, GsmCallManager.computeRemainingRouteSettleDelayMs(500L, baseNs, baseNs - 50_000_000L))
+  }
 }

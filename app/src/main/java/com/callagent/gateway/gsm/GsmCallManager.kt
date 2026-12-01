@@ -656,6 +656,7 @@ object GsmCallManager {
             }
         private val stateLock = Any()
         private var pendingSetupFuture: ScheduledFuture<*>? = null
+        private var pendingDelayedFuture: ScheduledFuture<*>? = null
         private var currentLatch: CountDownLatch? = null
         private var currentResult: MixerSetupWaitResult = MixerSetupWaitResult.NOT_NEEDED
 
@@ -671,6 +672,8 @@ object GsmCallManager {
             val latch = CountDownLatch(1)
             synchronized(stateLock) {
                 pendingSetupFuture?.cancel(false)
+                pendingDelayedFuture?.cancel(false)
+                pendingDelayedFuture = null
                 currentLatch?.countDown()
                 currentLatch = latch
                 currentResult = if (setupRequired) {
@@ -723,11 +726,28 @@ object GsmCallManager {
             }
         }
 
+        fun scheduleDelayedCallCommand(expectedGen: Long, delayMs: Long, action: () -> Unit) {
+            val future = executor.schedule({
+                if (generation.get() != expectedGen) return@schedule
+                action()
+            }, delayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+            synchronized(stateLock) {
+                if (generation.get() == expectedGen) {
+                    pendingDelayedFuture?.cancel(false)
+                    pendingDelayedFuture = future
+                } else {
+                    future.cancel(false)
+                }
+            }
+        }
+
         fun scheduleRestore(restoreAction: () -> Unit): Long {
             val restoreGen = generation.incrementAndGet()
             synchronized(stateLock) {
                 pendingSetupFuture?.cancel(false)
                 pendingSetupFuture = null
+                pendingDelayedFuture?.cancel(false)
+                pendingDelayedFuture = null
                 currentResult = MixerSetupWaitResult.NOT_NEEDED
                 currentLatch?.countDown()
                 currentLatch = null
@@ -763,6 +783,30 @@ object GsmCallManager {
     }
 
     private val mixerSerializer = MixerCommandSerializer("GsmMixer")
+
+    /** Monotonic timestamp (`System.nanoTime()`) of the latest [configureAudioBridge]. */
+    @Volatile private var audioBridgeConfiguredAtNs: Long = 0L
+
+    /**
+     * Compute how many milliseconds remain of [settleDelayMs] since [configuredAtNs].
+     * Conservatively returns [settleDelayMs] if [configuredAtNs] was not recorded.
+     */
+    internal fun computeRemainingRouteSettleDelayMs(
+        settleDelayMs: Long,
+        configuredAtNs: Long,
+        nowNs: Long
+    ): Long {
+        if (settleDelayMs <= 0L) return 0L
+        if (configuredAtNs <= 0L) return settleDelayMs
+        val elapsedNs = nowNs - configuredAtNs
+        if (elapsedNs < 0L) return settleDelayMs
+        val elapsedMs = elapsedNs / 1_000_000L
+        return (settleDelayMs - elapsedMs).coerceAtLeast(0L)
+    }
+
+    /** Remaining portion of [settleDelayMs] elapsed since the latest [configureAudioBridge]. */
+    fun remainingRouteSettleDelayMs(settleDelayMs: Long, nowNs: Long = System.nanoTime()): Long =
+        computeRemainingRouteSettleDelayMs(settleDelayMs, audioBridgeConfiguredAtNs, nowNs)
 
     /** Current mixer generation token, incremented on each call setup and restore. */
     fun currentMixerGeneration(): Long = mixerSerializer.currentGeneration()
@@ -823,6 +867,7 @@ object GsmCallManager {
 
     /** Configure audio for GSM↔SIP bridge using the active device profile. */
     private fun configureAudioBridge() {
+        audioBridgeConfiguredAtNs = System.nanoTime()
         try {
             // Run ALSA mixer discovery on first call for diagnostics
             runMixerDiscovery()
@@ -866,10 +911,13 @@ object GsmCallManager {
                     }
                     enforceVolumes(am)
 
-                    // Delay and serialize critical mixer/volume setup on GsmMixer so
-                    // stale setups cannot outlive restoreAudio() or clobber mixerCaptureCmd.
-                    mixerSerializer.scheduleSetup(
-                        delayMs = profile.routeChangeDelayMs,
+                    // Serialize critical mixer/volume setup on GsmMixer so stale setups cannot
+                    // outlive restoreAudio() or clobber mixerCaptureCmd. On profiles with
+                    // immediateMixerSetup (SM6150), run critical ALSA setup immediately and
+                    // schedule a separate post-route enforceVolumes() pass after routeChangeDelayMs.
+                    val mixerDelayMs = if (profile.immediateMixerSetup) 0L else profile.routeChangeDelayMs
+                    val mixerGen = mixerSerializer.scheduleSetup(
+                        delayMs = mixerDelayMs,
                         setupRequired = profile.mixerSetupCmd.isNotEmpty(),
                         setupAction = {
                             enforceVolumes(am)
@@ -879,6 +927,11 @@ object GsmCallManager {
                             scheduleMixerVerifyReadback()
                         }
                     )
+                    if (profile.immediateMixerSetup && profile.routeChangeDelayMs > 0L) {
+                        mixerSerializer.scheduleDelayedCallCommand(mixerGen, profile.routeChangeDelayMs) {
+                            enforceVolumes(am)
+                        }
+                    }
 
                     // Samsung Exynos re-route dance REMOVED (v2.8.39):
                     // v2.8.38 tried earpiece→speaker re-route at t=3s to force HAL
@@ -988,6 +1041,7 @@ object GsmCallManager {
 
     /** Restore audio state when call ends */
     private fun restoreAudio() {
+        audioBridgeConfiguredAtNs = 0L
         // Bump generation, cancel any pending delayed setup for the ended call,
         // and serialize restore behind any in-flight su command on GsmMixer.
         mixerSerializer.scheduleRestore { batchMixerRestore() }

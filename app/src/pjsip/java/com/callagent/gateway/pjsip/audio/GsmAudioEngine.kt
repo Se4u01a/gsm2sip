@@ -1,7 +1,10 @@
 package com.callagent.gateway.pjsip.audio
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AppOpsManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -57,7 +60,13 @@ class GsmAudioEngine(
   private val profile: DeviceProfile = GsmCallManager.profile,
   private val streamStatProvider: (() -> String?)? = null,
   private val initAudioOverride: (() -> Boolean)? = null,
-  private val teardownCleanupHook: (() -> Unit)? = null
+  private val teardownCleanupHook: (() -> Unit)? = null,
+  private val openCaptureOverride: (() -> Pair<CaptureSource, Int>?)? = null,
+  private val initPlaybackOverride: (() -> Boolean)? = null,
+  private val routeSettleDelayProvider: (Long) -> Long = { GsmCallManager.remainingRouteSettleDelayMs(it) },
+  private val mixerSetupAwaitProvider: (Long) -> GsmCallManager.MixerSetupWaitResult = {
+    GsmCallManager.awaitMixerSetupResult(it)
+  }
 ) : GsmAudioSession {
 
   interface Listener {
@@ -156,6 +165,9 @@ class GsmAudioEngine(
   private var playDump: FileOutputStream? = null
 
   @Volatile
+  private var earlyCaptureThread: Thread? = null
+
+  @Volatile
   private var workers: List<Thread> = emptyList()
 
   /**
@@ -217,11 +229,11 @@ class GsmAudioEngine(
         return false
       }
 
-      if (dumpOn) {
+      if (dumpOn && capDump == null && playDump == null) {
         openAudioDumps()
       }
 
-      synchronized(resourceLock) {
+      val startedAll = synchronized(resourceLock) {
         val canRun = synchronized(lifecycleLock) {
           if (lifecycleState == LifecycleState.STARTING && running.get() && !stopped.get()) {
             lifecycleState = LifecycleState.RUNNING
@@ -231,14 +243,20 @@ class GsmAudioEngine(
           }
         }
         if (!canRun) {
-          running.set(false)
-          cleanupPartialInit()
-          return false
+          false
+        } else {
+          val playThread = loopThread("GSM-Play", urgentAudio = true) { playbackLoop() }
+          val captThread = earlyCaptureThread ?: loopThread("GSM-Capt", urgentAudio = true) { captureInitAndLoop() }
+          val diagThread = loopThread("GSM-Diag", urgentAudio = false) { diagnosticsLoop() }
+          earlyCaptureThread = null
+          workers = listOf(playThread, captThread, diagThread)
+          true
         }
-        val playThread = loopThread("GSM-Play", urgentAudio = true) { playbackLoop() }
-        val captThread = loopThread("GSM-Capt", urgentAudio = true) { captureInitAndLoop() }
-        val diagThread = loopThread("GSM-Diag", urgentAudio = false) { diagnosticsLoop() }
-        workers = listOf(playThread, captThread, diagThread)
+      }
+      if (!startedAll) {
+        running.set(false)
+        cleanupPartialInit()
+        return false
       }
     } finally {
       startThread = null
@@ -308,73 +326,7 @@ class GsmAudioEngine(
           Thread.currentThread().interrupt()
         }
 
-        closeAudioDumps()
-
-        val ws: List<Thread>
-        val earlyCap: CaptureSource?
-        synchronized(resourceLock) {
-          ws = workers
-          workers = emptyList()
-          earlyCap = capture
-        }
-        try {
-          earlyCap?.close()
-        } catch (_: Exception) {
-        }
-
-        val self = Thread.currentThread()
-        for (t in ws) {
-          if (t !== self) {
-            try {
-              t.interrupt()
-            } catch (_: Exception) {
-            }
-          }
-        }
-        for (t in ws) {
-          if (t !== self) {
-            try {
-              t.join(JOIN_TIMEOUT_MS)
-            } catch (_: InterruptedException) {
-            }
-          }
-        }
-
-        val finalCap: CaptureSource?
-        val trk: AudioTrack?
-        synchronized(resourceLock) {
-          finalCap = capture
-          capture = null
-          trk = audioTrack
-          audioTrack = null
-        }
-
-        stopRootPcm()
-
-        if (earlyCap != null && earlyCap !== finalCap) {
-          try {
-            earlyCap.release()
-          } catch (e: Exception) {
-            Log.w(TAG, "Early capture release warning: ${e.message}")
-          }
-        }
-        try {
-          finalCap?.release()
-        } catch (e: Exception) {
-          Log.w(TAG, "Capture release warning: ${e.message}")
-        }
-
-        if (trk != null) {
-          try {
-            trk.stop()
-          } catch (_: Exception) {
-          }
-          try {
-            trk.release()
-          } catch (e: Exception) {
-            Log.w(TAG, "AudioTrack release warning: ${e.message}")
-          }
-        }
+        releaseWorkersAndResources()
 
         teardownCleanupHook?.invoke()
 
@@ -395,19 +347,21 @@ class GsmAudioEngine(
 
   @SuppressLint("MissingPermission")
   private fun initAudio(): Boolean {
+    val initStartNs = System.nanoTime()
+
     // 1. Mark HAL voice sessions ACTIVE (call_state=2) BEFORE opening any stream.
     setHalCallState(2)
     applyHalCallParams()
 
-    // 2. Route settle delay (500 ms on SM6150 so Telecom speaker route settles before
-    //    AudioRecord/AudioTrack creation).
-    if (profile.audioRouteSettleDelayMs > 0L) {
-      Log.i(TAG, "Waiting ${profile.audioRouteSettleDelayMs}ms for audio route to settle")
-      try {
-        Thread.sleep(profile.audioRouteSettleDelayMs)
-      } catch (_: InterruptedException) {
-        Thread.currentThread().interrupt()
-        return false
+    // 2. For profiles that do NOT prime capture before playback, wait the remaining
+    //    Telecom route-settle window before opening any audio stream.
+    var preCaptureSettleMs = 0L
+    if (!profile.primeCaptureBeforePlayback && profile.audioRouteSettleDelayMs > 0L) {
+      val remMs = routeSettleDelayProvider(profile.audioRouteSettleDelayMs)
+      if (remMs > 0L) {
+        Log.i(TAG, "Waiting ${remMs}ms (of ${profile.audioRouteSettleDelayMs}ms) for audio route to settle")
+        if (!sleepQuiet(remMs)) return false
+        preCaptureSettleMs = remMs
       }
       if (!running.get()) return false
     }
@@ -416,25 +370,26 @@ class GsmAudioEngine(
     //     (e.g. SM6150 'Voc Rec Config 2', 'Incall_Music Audio Mixer MultiMedia*') are
     //     applied BEFORE AudioRecord/AudioTrack open and cannot clobber mixerCaptureCmd.
     callMixerGeneration = GsmCallManager.currentMixerGeneration()
+    var mixerWaitMs = 0L
     if (profile.mixerSetupCmd.isNotEmpty()) {
       val waitStartNs = System.nanoTime()
-      val result = GsmCallManager.awaitMixerSetupResult(MIXER_SETUP_WAIT_TIMEOUT_MS)
-      val waitedMs = (System.nanoTime() - waitStartNs) / 1_000_000L
+      val result = mixerSetupAwaitProvider(MIXER_SETUP_WAIT_TIMEOUT_MS)
+      mixerWaitMs = (System.nanoTime() - waitStartNs) / 1_000_000L
       if (!running.get()) return false
       when (result) {
         GsmCallManager.MixerSetupWaitResult.COMPLETED,
         GsmCallManager.MixerSetupWaitResult.NOT_NEEDED -> {
-          if (waitedMs >= 10L) {
-            Log.i(TAG, "Waited ${waitedMs}ms for GSM mixer setup ($result)")
+          if (mixerWaitMs >= 10L) {
+            Log.i(TAG, "Waited ${mixerWaitMs}ms for GSM mixer setup ($result)")
           }
         }
         GsmCallManager.MixerSetupWaitResult.TIMED_OUT -> {
-          Log.w(TAG, "GSM mixer setup timed out after ${waitedMs}ms — continuing serialized on GsmMixer")
-          listener?.onAudioError("GSM mixer setup timed out after ${waitedMs}ms")
+          Log.w(TAG, "GSM mixer setup timed out after ${mixerWaitMs}ms — continuing serialized on GsmMixer")
+          listener?.onAudioError("GSM mixer setup timed out after ${mixerWaitMs}ms")
         }
         GsmCallManager.MixerSetupWaitResult.FAILED -> {
-          Log.w(TAG, "GSM mixer setup failed after ${waitedMs}ms — queuing serialized retry")
-          listener?.onAudioError("GSM mixer setup failed after ${waitedMs}ms")
+          Log.w(TAG, "GSM mixer setup failed after ${mixerWaitMs}ms — queuing serialized retry")
+          listener?.onAudioError("GSM mixer setup failed after ${mixerWaitMs}ms")
           val retryCmd = DeviceProfile.resolveCmd(profile.mixerSetupCmd)
           GsmCallManager.submitCallMixerCommand(callMixerGeneration, "setup-retry", retryCmd)
         }
@@ -452,31 +407,34 @@ class GsmAudioEngine(
     }
 
     // 4. Open AudioRecord (unless profile uses RootCapture first, e.g. Pixel 7 tinycap).
-    val configs = if (profile.rootCapture != null) {
-      emptyList()
-    } else {
-      buildCaptureConfigs(wideband)
-    }
-
-    for (cfg in configs) {
-      if (!running.get()) return false
-      val opened = tryOpenAudioRecord(cfg)
-      if (opened != null) {
-        capture = opened
-        captureRate = cfg.rate
-        audioSourceName = cfg.name
-        currentSourceId = cfg.source
-        Log.i(TAG, "Capture: source=${cfg.name} (${cfg.rate}Hz, port=${portRate}Hz)")
-        // Prime capture BEFORE creating AudioTrack on profiles that require it (SM6150/Pixel4a).
-        if (profile.primeCaptureBeforePlayback) {
-          try {
-            opened.record.startRecording()
-            Log.i(TAG, "Primed capture before playback: ${cfg.name} state=${opened.record.recordingState}")
-          } catch (e: Exception) {
-            Log.w(TAG, "Capture prime failed for ${cfg.name}: ${e.message}")
+    val overrideCap = openCaptureOverride?.invoke()
+    if (overrideCap != null) {
+      capture = overrideCap.first
+      captureRate = overrideCap.second
+      audioSourceName = overrideCap.first.name
+      currentSourceId = -1
+    } else if (profile.rootCapture == null) {
+      val configs = buildCaptureConfigs(wideband)
+      for (cfg in configs) {
+        if (!running.get()) return false
+        val opened = tryOpenAudioRecord(cfg)
+        if (opened != null) {
+          capture = opened
+          captureRate = cfg.rate
+          audioSourceName = cfg.name
+          currentSourceId = cfg.source
+          Log.i(TAG, "Capture: source=${cfg.name} (${cfg.rate}Hz, port=${portRate}Hz)")
+          // Prime capture BEFORE creating AudioTrack on profiles that require it (SM6150/Pixel4a).
+          if (profile.primeCaptureBeforePlayback) {
+            try {
+              opened.record.startRecording()
+              Log.i(TAG, "Primed capture before playback: ${cfg.name} state=${opened.record.recordingState}")
+            } catch (e: Exception) {
+              Log.w(TAG, "Capture prime failed for ${cfg.name}: ${e.message}")
+            }
           }
+          break
         }
-        break
       }
     }
 
@@ -484,8 +442,51 @@ class GsmAudioEngine(
       Log.w(TAG, "No AudioRecord source opened during initAudio; capture loop will retry")
     }
 
-    // 5. Create AudioTrack for downlink playback (SIP -> GSM uplink).
-    return initPlaybackTrack()
+    val captureReadyMs = (System.nanoTime() - initStartNs) / 1_000_000L
+
+    // 4b. On profiles that prime capture before playback (SM6150), spawn GSM-Capt
+    //     immediately so live GSM downlink audio reaches SIP RTP without waiting for
+    //     AudioTrack's Telecom route-settle delay or AudioTrack creation.
+    if (profile.primeCaptureBeforePlayback && capture != null) {
+      if (dumpOn && capDump == null && playDump == null) {
+        openAudioDumps()
+      }
+      val startedEarly = synchronized(resourceLock) {
+        if (!running.get() || stopped.get()) {
+          false
+        } else {
+          val captThread = loopThread("GSM-Capt", urgentAudio = true) { captureInitAndLoop() }
+          earlyCaptureThread = captThread
+          workers = listOf(captThread)
+          true
+        }
+      }
+      if (!startedEarly) return false
+    }
+
+    // 5. Wait only the remaining Telecom route-settle window before creating AudioTrack
+    //    so SM6150's incall_music_uplink track is never recreated on speaker transition.
+    var playbackSettleMs = 0L
+    if (profile.primeCaptureBeforePlayback && profile.audioRouteSettleDelayMs > 0L) {
+      val remMs = routeSettleDelayProvider(profile.audioRouteSettleDelayMs)
+      if (remMs > 0L) {
+        Log.i(TAG, "Waiting ${remMs}ms (of ${profile.audioRouteSettleDelayMs}ms) before AudioTrack creation (capture running)")
+        if (!sleepQuiet(remMs)) return false
+        playbackSettleMs = remMs
+      }
+      if (!running.get()) return false
+    }
+
+    // 6. Create AudioTrack for downlink playback (SIP -> GSM uplink).
+    val playbackOk = initPlaybackOverride?.invoke() ?: initPlaybackTrack()
+    val totalInitMs = (System.nanoTime() - initStartNs) / 1_000_000L
+    Log.i(
+      TAG,
+      "GsmAudioEngine init timing: ok=$playbackOk mixerWait=${mixerWaitMs}ms " +
+        "captureReady=${captureReadyMs}ms settleWait=${preCaptureSettleMs + playbackSettleMs}ms " +
+        "total=${totalInitMs}ms earlyCapt=${earlyCaptureThread != null}"
+    )
+    return playbackOk
   }
 
   private fun initPlaybackTrack(): Boolean {
@@ -652,22 +653,64 @@ class GsmAudioEngine(
     return true
   }
 
-  private fun cleanupPartialInit() {
-    val cap: CaptureSource?
+  private fun releaseWorkersAndResources() {
+    closeAudioDumps()
+
+    val ws: List<Thread>
+    val earlyCap: CaptureSource?
+    synchronized(resourceLock) {
+      ws = workers
+      workers = emptyList()
+      earlyCaptureThread = null
+      earlyCap = capture
+    }
+    try {
+      earlyCap?.close()
+    } catch (_: Exception) {
+    }
+
+    val self = Thread.currentThread()
+    for (t in ws) {
+      if (t !== self) {
+        try {
+          t.interrupt()
+        } catch (_: Exception) {
+        }
+      }
+    }
+    for (t in ws) {
+      if (t !== self) {
+        try {
+          t.join(JOIN_TIMEOUT_MS)
+        } catch (_: InterruptedException) {
+        }
+      }
+    }
+
+    val finalCap: CaptureSource?
     val trk: AudioTrack?
     synchronized(resourceLock) {
-      cap = capture
+      finalCap = capture
       capture = null
       trk = audioTrack
       audioTrack = null
     }
+
     stopRootPcm()
-    if (cap != null) {
+
+    if (earlyCap != null && earlyCap !== finalCap) {
       try {
-        cap.release()
-      } catch (_: Exception) {
+        earlyCap.release()
+      } catch (e: Exception) {
+        Log.w(TAG, "Early capture release warning: ${e.message}")
       }
     }
+    try {
+      finalCap?.release()
+    } catch (e: Exception) {
+      Log.w(TAG, "Capture release warning: ${e.message}")
+    }
+
     if (trk != null) {
       try {
         trk.stop()
@@ -675,9 +718,14 @@ class GsmAudioEngine(
       }
       try {
         trk.release()
-      } catch (_: Exception) {
+      } catch (e: Exception) {
+        Log.w(TAG, "AudioTrack release warning: ${e.message}")
       }
     }
+  }
+
+  private fun cleanupPartialInit() {
+    releaseWorkersAndResources()
     stopHalAudioImmediately()
     restoreHalCallParams()
   }
@@ -1579,7 +1627,7 @@ class GsmAudioEngine(
   }
 
   private fun reAssertAppOps() {
-    ensureRecordAudioAppOps(context)
+    ensureRecordAudioAppOps(context, forceRootProbe = true)
   }
 
   // ── Audio dumps & utilities ─────────────────────────────────────────
@@ -1680,11 +1728,39 @@ class GsmAudioEngine(
     }
 
     /**
-     * Fast-probe + grant `RECORD_AUDIO` appops synchronously via [RootShell].
+     * Fast in-process check for runtime `RECORD_AUDIO` permission and `OPSTR_RECORD_AUDIO`.
+     * Avoids a ~100-250 ms `su` fork on the call-start critical path when already allowed.
+     */
+    internal fun isRecordAudioAllowedInProcess(context: Context): Boolean {
+      val granted = try {
+        context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+      } catch (_: Exception) {
+        false
+      }
+      if (!granted) return false
+      val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return false
+      val mode = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_RECORD_AUDIO, Process.myUid(), context.packageName)
+        } else {
+          @Suppress("DEPRECATION")
+          appOps.checkOpNoThrow(AppOpsManager.OPSTR_RECORD_AUDIO, Process.myUid(), context.packageName)
+        }
+      } catch (_: Exception) {
+        return false
+      }
+      return mode == AppOpsManager.MODE_ALLOWED
+    }
+
+    /**
+     * Fast-probe + grant `RECORD_AUDIO` appops via [RootShell] when needed.
      * Matches `CallOrchestrator.forceAllowRecordAudio()` so `AudioRecord` never
      * silently receives zeros on screen-off / background start on Android 12+.
      */
-    fun ensureRecordAudioAppOps(context: Context) {
+    fun ensureRecordAudioAppOps(context: Context, forceRootProbe: Boolean = false) {
+      if (!forceRootProbe && isRecordAudioAllowedInProcess(context)) {
+        return
+      }
       val pkg = context.packageName
       val uidFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) "--uid " else ""
       try {

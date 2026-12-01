@@ -220,6 +220,20 @@
   - Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon` — PASS (`119/119` pjsip + `69/69` legacy, 0 новых предупреждений);
   - legacy SIP/RTP исходники не изменены.
 
+### 3.3. Устранение ~0.9–1.2 с тишины в начале разговора на SM6150 (разбор `7fe362e5-67b5-1240-42a1-c6c5217529b5.pcap`)
+- **Статус:** `DONE`
+- **Зависимости:** `R2`
+- **Цель:** устранить потерю первой ~1 с голоса абонента в начале разговора (по дампу `7fe362e5`: 43 подряд RTP-пакета PCMA с чистыми нулями `0xd5` в первые `+874 ms` после `200 OK` до первого кадра `VOICE_DOWNLINK`), не нарушая 500 мс защиту стабилизации маршрута для `AudioTrack` (`incall_music_uplink`) на SM6150:
+  1. Убрать синхронный `su` вызов `ensureRecordAudioAppOps()` с критического пути старта аудио: добавить быструю in-process проверку (`checkSelfPermission(RECORD_AUDIO)` + `AppOpsManager.unsafeCheckOpNoThrow/checkOpNoThrow == MODE_ALLOWED`) с fallback на `RootShell` и асинхронный прогрев `preWarmAudioAppOps(gen)` на этапах `GSM_DIALING`/`GSM_RINGING` (`GsmAudioEngine.kt`, `PjCallOrchestrator.kt`).
+  2. На цифровых профилях с `immediateMixerSetup = true` (`sm6150()`) запускать критичную запись микшера (`applyCriticalMixerSetup`: `Voc Rec Config 2`, `VOC_REC_DL = 1`) немедленно при `configureAudioBridge()` (`delayMs = 0`) и отдельно планировать отложенный проход `enforceVolumes(am)` через `routeChangeDelayMs` (`500 ms`) с защитой по поколению и отменой при `restoreAudio()` (`DeviceProfile.kt`, `GsmCallManager.kt`).
+  3. Фиксировать метку времени `audioBridgeConfiguredAtNs` в `configureAudioBridge()` и ожидать в `GsmAudioEngine` только остаток окна `audioRouteSettleDelayMs` (`remainingRouteSettleDelayMs`) вместо повторного полного сна `500 ms` (`GsmCallManager.kt`, `GsmAudioEngine.kt`).
+  4. На профилях с `primeCaptureBeforePlayback = true` (SM6150) запускать поток `GSM-Capt` немедленно после `AudioRecord.startRecording()` — до сна остатка `audioRouteSettleDelayMs` и создания `AudioTrack` (`initPlaybackTrack`), с сохранением полной 500 мс защиты для `AudioTrack`, единой корректной очистки раннего `GSM-Capt` при `stop()`/`initAudio()` failure и структурированным логом таймингов старта (`GsmAudioEngine.kt`).
+- **Критерии приёмки (выполнено):**
+  - добавлены 6 детерминированных unit-/Robolectric-тестов (`MixerCommandSerializerTest` +2, `GsmAudioEngineLifecycleTest` +3, `PjCallOrchestratorTest` +1);
+  - `.\tools\Dev.ps1 check` — PASS (`76` управляемых файлов, `2/2` host C++ теста);
+  - Docker `./gradlew testPjsipDebugUnitTest testLegacyDebugUnitTest assemblePjsipDebug assembleLegacyDebug --no-daemon` — PASS (`125/125` pjsip + `71/71` legacy, 0 новых предупреждений);
+  - legacy SIP/RTP исходники не изменены.
+
 ---
 
 ## Этап 4 — INI-конфигурация, безопасное перечитывание, файловые логи, удаление обычного GUI (`planned`)
