@@ -148,4 +148,25 @@ class PjSipEngineSupportTest {
     assertFalse(tracker.hasPending())
     assertEquals(-1, tracker.pendingSlot())
   }
+
+  @Test
+  fun pjsipLogConfigDeliversLevel4SipWireTracesAndClassifierRecognizesRxTxDumps() {
+    // R4-05 regression: PJSIP 2.18 pjsua_core.c::log_writer drops PJ_LOG(4, ...) SIP RX/TX
+    // dumps before calling GatewayLogWriter if consoleLevel < 4.
+    assertTrue("PJSIP_LOG_LEVEL must be >= 4", PjSipEngine.PJSIP_LOG_LEVEL >= 4L)
+    assertTrue("PJSIP_CONSOLE_LEVEL must be >= 4", PjSipEngine.PJSIP_CONSOLE_LEVEL >= 4L)
+
+    assertTrue(
+      PjSipEngine.isSipWireTrace(
+        "TX 580 bytes Request msg REGISTER/cseq=1 (tdta0x1234) to UDP 172.16.10.113:5160:\nREGISTER sip:172.16.10.113 SIP/2.0"
+      )
+    )
+    assertTrue(
+      PjSipEngine.isSipWireTrace(
+        "RX 412 bytes Response msg 200/REGISTER/cseq=1 (rdata0x5678) from UDP 172.16.10.113:5160:\nSIP/2.0 200 OK"
+      )
+    )
+    assertTrue(PjSipEngine.isSipWireTrace("--begin msg--\nINVITE sip:100@172.16.10.113 SIP/2.0"))
+    assertFalse(PjSipEngine.isSipWireTrace("pjsua_core.c  PJSUA state changed: INIT --> STARTING"))
+  }
 }

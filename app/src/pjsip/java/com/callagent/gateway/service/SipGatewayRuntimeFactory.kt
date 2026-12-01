@@ -42,6 +42,7 @@ object SipGatewayRuntimeFactory {
     val simNumberLookup: GsmCallManager.SimNumberLookup?
     val stage1SipOnlyProvider: (() -> Boolean)?
     val dumpAudioProvider: (() -> Boolean)?
+    val initialAudioDiag: Boolean
 
     if (iniConfig != null) {
       config = iniConfig.toSipConfig(localIp = localIp)
@@ -55,6 +56,7 @@ object SipGatewayRuntimeFactory {
       )
       stage1SipOnlyProvider = { iniConfig.media.stage1SipOnly }
       dumpAudioProvider = { iniConfig.audio.dumpAudio }
+      initialAudioDiag = iniConfig.audio.audioDiag
     } else {
       val prefs = service.getSharedPreferences("gateway", Context.MODE_PRIVATE)
       audioMode = when (prefs.getString("stage1_audio_mode", "gsm")?.lowercase()) {
@@ -87,6 +89,7 @@ object SipGatewayRuntimeFactory {
       simNumberLookup = null
       stage1SipOnlyProvider = null
       dumpAudioProvider = { false }
+      initialAudioDiag = prefs.getBoolean("audio_diag", false)
     }
 
     val engine = PjSipEngine()
@@ -95,6 +98,7 @@ object SipGatewayRuntimeFactory {
       sipEngine = engine,
       audioMode = audioMode,
       dumpAudioProvider = dumpAudioProvider,
+      initialAudioDiag = initialAudioDiag,
       ownNumberProvider = ownNumberProvider,
       simNumberLookup = simNumberLookup,
       stage1SipOnlyProvider = stage1SipOnlyProvider,
@@ -146,6 +150,10 @@ object SipGatewayRuntimeFactory {
 
       override fun setMonitorEnabled(enabled: Boolean) {
         orchestrator.setMonitorEnabled(enabled)
+      }
+
+      override fun setAudioDiagEnabled(enabled: Boolean) {
+        orchestrator.setAudioDiagEnabled(enabled)
       }
 
       override fun sendSipMessage(

@@ -473,8 +473,8 @@ class PjSipEngine : SipEngine {
 
     val writer = GatewayLogWriter()
     logWriter = writer
-    epCfg.logConfig.level = 4L
-    epCfg.logConfig.consoleLevel = 3L
+    epCfg.logConfig.level = PJSIP_LOG_LEVEL
+    epCfg.logConfig.consoleLevel = PJSIP_CONSOLE_LEVEL
     epCfg.logConfig.writer = writer
     epCfg.logConfig.decor = (epCfg.logConfig.decor.toInt() and
       (pj_log_decoration.PJ_LOG_HAS_CR or pj_log_decoration.PJ_LOG_HAS_NEWLINE).inv()).toLong()
@@ -764,11 +764,7 @@ class PjSipEngine : SipEngine {
     override fun write(entry: LogEntry) {
       val msg = entry.msg?.trim() ?: return
       if (msg.isEmpty()) return
-      val isSipWireTrace = msg.contains("SIP/2.0") ||
-        msg.contains("--begin msg--") ||
-        msg.contains("TX ") && msg.contains(" bytes ") ||
-        msg.contains("RX ") && msg.contains(" bytes ")
-      if (isSipWireTrace) {
+      if (isSipWireTrace(msg)) {
         GatewayLog.sipTrace(PJ_LOG_TAG, msg)
         return
       }
@@ -951,6 +947,7 @@ class PjSipEngine : SipEngine {
       val handle = SipCallHandle(callId = id, generation = generation)
       val mediaVec = ci.media
       var audioHandled = false
+      var audioConnectError: String? = null
 
       for (i in 0 until mediaVec.size) {
         val cmi = mediaVec[i]
@@ -979,19 +976,28 @@ class PjSipEngine : SipEngine {
                 audioHandled = true
               }
               AudioConnectOutcome.FAILED -> {
-                emitLog("ERROR: Media connect failed callId=$id slot=$slot codec=$codecName/${clockRate}Hz")
+                val detail = "Media connect failed callId=$id slot=$slot codec=$codecName/${clockRate}Hz"
+                emitLog("ERROR: $detail")
+                audioConnectError = detail
               }
             }
             break
           } catch (e: Exception) {
-            Log.w(TAG, "Failed connecting audio media idx=$i: ${e.message}")
+            val detail = "Failed connecting audio media idx=$i: ${e.message}"
+            Log.w(TAG, detail)
+            audioConnectError = detail
           }
         }
       }
 
       if (!audioHandled) {
         disconnectCallAudio()
-        listener?.onCallMediaInactive(handle)
+        val connectError = audioConnectError
+        if (connectError != null) {
+          listener?.onCallMediaConnectFailed(handle, connectError)
+        } else {
+          listener?.onCallMediaInactive(handle)
+        }
       }
     }
 
@@ -1049,7 +1055,10 @@ class PjSipEngine : SipEngine {
               }
             }
             if (!abandoned && !stopping.get()) {
-              listener?.onCallMediaInactive(SipCallHandle(callId = id, generation = generation))
+              listener?.onCallMediaConnectFailed(
+                SipCallHandle(callId = id, generation = generation),
+                "PJMEDIA conference connect failed ($srcSlot->$dstSlot status=$status)"
+              )
             }
           }
           return true
@@ -1294,6 +1303,20 @@ class PjSipEngine : SipEngine {
     private const val IP_CHANGE_DEBOUNCE_MS = 1_500L
     private const val SESSION_TIMER_MIN_SE_SEC = 90L
     private const val SESSION_TIMER_EXPIRES_SEC = 1800L
+
+    // Both level and consoleLevel MUST be >= 4 so PJSIP 2.18 pjsua_core.c::log_writer
+    // delivers PJ_LOG(4, ...) SIP RX/TX wire dumps to GatewayLogWriter (R4-05).
+    // GatewayLogWriter routes wire traces exclusively to GatewayLog.sipTrace(...) which
+    // suppresses both logcat and file output when logging.sip_trace=false and redacts
+    // them via LogRedactor when logging.sip_trace=true.
+    internal const val PJSIP_LOG_LEVEL = 4L
+    internal const val PJSIP_CONSOLE_LEVEL = 4L
+
+    internal fun isSipWireTrace(msg: String): Boolean =
+      msg.contains("SIP/2.0") ||
+        msg.contains("--begin msg--") ||
+        (msg.contains("TX ") && msg.contains(" bytes ")) ||
+        (msg.contains("RX ") && msg.contains(" bytes "))
 
     // From PJPROJECT 2.18 pjmedia/include/pjmedia/stream.h (not re-exported in SWIG symbols.i).
     private const val PJMEDIA_STREAM_DTMF_IS_UPDATE: Long = 1L shl 0

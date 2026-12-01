@@ -118,12 +118,17 @@ class ConfigReloadController {
       val inFlight = inFlightConfig
       val current = activeConfig
       if (inFlight == null && current != null && fingerprint == activeFingerprint && pendingConfig == null) {
+        // Restoring the exact last working INI after a rejected invalid edit clears lastError
+        // without restarting SIP (R4-06).
+        lastError = null
         return Action.NoChange
       }
       if (inFlight != null && fingerprint == inFlightFingerprint && pendingConfig == null) {
+        lastError = null
         return Action.NoChange
       }
       if (pendingConfig != null && fingerprint == pendingFingerprint) {
+        lastError = null
         return Action.NoChange
       }
 
@@ -182,6 +187,21 @@ class ConfigReloadController {
         }
       }
     }
+
+  /**
+   * Computes the authoritative service config status label from controller state so
+   * [Action.NoChange] after restoring a valid INI (or cancelling a deferred edit)
+   * clears stale `CONFIG_ERROR` / `PENDING_RELOAD` labels (R4-06).
+   */
+  fun deriveStatusLabel(currentLabel: String, hasRuntime: Boolean): String = synchronized(lock) {
+    when {
+      lastError != null -> "CONFIG_ERROR"
+      pendingConfig != null -> "PENDING_RELOAD"
+      !hasRuntime && activeConfig?.sip?.autoconnect == false -> "AUTOCONNECT_OFF"
+      activeConfig != null -> "OK"
+      else -> currentLabel
+    }
+  }
 
   /**
    * Handles a missing or unreadable INI file.

@@ -66,6 +66,7 @@ class PjCallOrchestrator(
   private val sipEngine: SipEngine,
   private val audioMode: Stage1AudioMode = Stage1AudioMode.GSM_BRIDGE,
   private val dumpAudioProvider: (() -> Boolean)? = null,
+  initialAudioDiag: Boolean = false,
   private val ownNumberProvider: ((slot: Int?) -> String)? = null,
   private val simNumberLookup: GsmCallManager.SimNumberLookup? = null,
   private val stage1SipOnlyProvider: (() -> Boolean)? = null,
@@ -75,7 +76,8 @@ class PjCallOrchestrator(
       pipe = PjSipAudioFramePipe(sampleRateHz = rate, generation = gen),
       profile = GsmCallManager.profile,
       streamStatProvider = statProvider,
-      dumpAudio = dumpAudioProvider?.invoke() ?: false
+      dumpAudio = dumpAudioProvider?.invoke() ?: false,
+      initialAudioDiag = initialAudioDiag
     )
   },
   private val ensureAppOps: () -> Unit = { GsmAudioEngine.ensureRecordAudioAppOps(context) },
@@ -137,6 +139,9 @@ class PjCallOrchestrator(
 
   @Volatile
   private var currentAgentMuted: Boolean = false
+
+  @Volatile
+  private var currentAudioDiagEnabled: Boolean = initialAudioDiag
 
   @Volatile
   private var audioReady: Boolean = true
@@ -301,6 +306,12 @@ class PjCallOrchestrator(
   fun setMonitorEnabled(enabled: Boolean) {
     isMonitoring = enabled
     emitLog("Monitor enabled=$enabled")
+  }
+
+  fun setAudioDiagEnabled(enabled: Boolean) {
+    currentAudioDiagEnabled = enabled
+    activeAudioSession?.audioDiagEnabled = enabled
+    emitLog("Audio diag enabled=$enabled")
   }
 
   // ── SipEngine.Listener ──────────────────────────────────────────────
@@ -483,6 +494,14 @@ class PjCallOrchestrator(
       rtpMonitor.setHold(true, nowMsProvider())
       emitLog("SIP media INACTIVE (RTP timeout paused)")
     }
+  }
+
+  override fun onCallMediaConnectFailed(handle: SipCallHandle, reason: String) = dispatch {
+    if (activeSipCall != handle) return@dispatch
+    val detail = "SIP media connect failed: $reason"
+    emitLog("ERROR: $detail — tearing down call")
+    listener?.onError(detail)
+    tearDown(detail)
   }
 
   override fun onCallEnded(info: SipCallEndInfo) = dispatch {
@@ -891,8 +910,11 @@ class PjCallOrchestrator(
       sipEngine.getCallStreamStatSummary(sipHandle)
     }
     val stopNotified = AtomicBoolean(false)
+    val startFinished = AtomicBoolean(false)
+    val startSucceeded = AtomicBoolean(false)
     val lastAudioError = AtomicReference<String?>(null)
     session.agentMuted = currentAgentMuted
+    session.audioDiagEnabled = currentAudioDiagEnabled
     session.listener = object : GsmAudioEngine.Listener {
       override fun onAudioStarted() {
         dispatch {
@@ -907,7 +929,20 @@ class PjCallOrchestrator(
       override fun onAudioError(error: String) {
         lastAudioError.set(error)
         dispatch {
-          emitLog("WARN: GSM audio error: $error")
+          if (stopped.get() || callGeneration.get() != gen || activeAudioSession !== session) {
+            return@dispatch
+          }
+          if (!startFinished.get()) {
+            // Error occurred while session.start() is still running; post-start completion
+            // handles teardown cleanly once start() returns (whether true or false).
+            emitLog("WARN: GSM audio error during start: $error")
+            return@dispatch
+          }
+          if (!startSucceeded.get()) return@dispatch
+          val detail = "GSM audio error: $error"
+          emitLog("ERROR: $detail — tearing down bridged call")
+          listener?.onError(detail)
+          tearDown(detail)
         }
       }
 
@@ -939,6 +974,7 @@ class PjCallOrchestrator(
           return@execute
         }
         session.agentMuted = currentAgentMuted
+        session.audioDiagEnabled = currentAudioDiagEnabled
         var startExceptionMessage: String? = null
         val started = try {
           session.start()
@@ -947,19 +983,27 @@ class PjCallOrchestrator(
           startExceptionMessage = e.message ?: e.javaClass.simpleName
           false
         }
-        if (!started || stopped.get() || callGeneration.get() != gen) {
+        startSucceeded.set(started)
+        startFinished.set(true)
+        val errorDuringStart = lastAudioError.get()
+        val failedAfterAsyncWorkerError = started && !errorDuringStart.isNullOrBlank()
+        if (!started || failedAfterAsyncWorkerError || stopped.get() || callGeneration.get() != gen) {
           try {
             session.stop()
           } catch (e: Exception) {
             Log.w(TAG, "GsmAudioSession.stop() warning after failed start: ${e.message}")
           }
         }
-        if (!started && !stopped.get() && callGeneration.get() == gen) {
-          val reasonDetail = startExceptionMessage ?: lastAudioError.get()
-          val detail = if (!reasonDetail.isNullOrBlank()) {
-            "GSM audio start failed ($reasonDetail)"
+        if ((!started || failedAfterAsyncWorkerError) && !stopped.get() && callGeneration.get() == gen) {
+          val reasonDetail = startExceptionMessage ?: errorDuringStart
+          val detail = if (!started) {
+            if (!reasonDetail.isNullOrBlank()) {
+              "GSM audio start failed ($reasonDetail)"
+            } else {
+              "GSM audio start failed"
+            }
           } else {
-            "GSM audio start failed"
+            "GSM audio error: $errorDuringStart"
           }
           dispatch {
             if (!stopped.get() && callGeneration.get() == gen && activeAudioSession === session) {

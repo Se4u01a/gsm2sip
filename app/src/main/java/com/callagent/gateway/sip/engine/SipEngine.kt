@@ -19,6 +19,13 @@ interface SipEngine {
     )
 
     fun onCallMediaInactive(handle: SipCallHandle)
+
+    /**
+     * Terminal media bridge connection failure (e.g., PJMEDIA conference slot connect failure),
+     * distinct from intentional SDP hold / inactive renegotiation ([onCallMediaInactive]).
+     */
+    fun onCallMediaConnectFailed(handle: SipCallHandle, reason: String) {}
+
     fun onCallEnded(info: SipCallEndInfo)
     fun onDtmfReceived(event: SipDtmfEvent)
     fun onLog(message: String)

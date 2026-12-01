@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import pathlib
 import re
+import subprocess
 import sys
 import time
 
@@ -61,6 +62,16 @@ NATIVE_TOP_FILES = [
     "native/config_site.h",
     "native/build-pjsip.sh",
 ]
+
+EXECUTABLE_SCRIPTS = (
+    "build.sh",
+    "setup.sh",
+    "gradlew",
+    "native/build-pjsip.sh",
+    "tools/push-config.sh",
+    "tools/ini-from-android-xml.py",
+    "tools/check_invariants.py",
+)
 
 CRLF_EXTS = {".ps1", ".ini", ".cmd"}
 TEXT_EXTS = {
@@ -231,6 +242,48 @@ def check_stage5_cleanup(errors: list[str]) -> None:
             errors.append('[STAGE5] app/build.gradle.kts must not declare legacy flavor')
 
 
+def check_scripts_and_git_modes(errors: list[str]) -> None:
+    # R4-02 regression: push-config.sh must pipe root commands over stdin (`su -c sh`),
+    # never pass multiline `su -c "..."` to `adb shell`.
+    push_sh = ROOT / "tools/push-config.sh"
+    if push_sh.is_file():
+        text = push_sh.read_text(encoding="utf-8")
+        if re.search(r'adb\s+.*shell\s+su\s+-c\s+"', text):
+            errors.append(
+                "[SCRIPT] tools/push-config.sh must not pass inline `su -c \"...\"` to `adb shell`; "
+                "pipe script into `su -c sh` via heredoc"
+            )
+        if 'shell "su -c sh" <<' not in text:
+            errors.append(
+                '[SCRIPT] tools/push-config.sh must execute root commands via `shell "su -c sh" <<`'
+            )
+
+    # R4-07 regression: documented executable scripts must have Git index mode 100755.
+    if (ROOT / ".git").exists():
+        proc = subprocess.run(
+            ["git", "ls-files", "-s", "--", *EXECUTABLE_SCRIPTS],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            modes: dict[str, str] = {}
+            for line in proc.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 4:
+                    modes[parts[3]] = parts[0]
+            for rel in EXECUTABLE_SCRIPTS:
+                mode = modes.get(rel)
+                if mode is None:
+                    errors.append(f"[GIT-MODE] Script not tracked in git index: {rel}")
+                elif mode != "100755":
+                    errors.append(
+                        f"[GIT-MODE] Executable script {rel} has mode {mode}, expected 100755 "
+                        f"(run: git update-index --chmod=+x {rel})"
+                    )
+
+
 def check_native_contracts(errors: list[str]) -> None:
     build_sh = ROOT / "native/build-pjsip.sh"
     if build_sh.is_file():
@@ -320,6 +373,7 @@ def main() -> int:
     checked_count = check_file_hygiene(errors)
     check_architecture_boundaries(errors)
     check_stage5_cleanup(errors)
+    check_scripts_and_git_modes(errors)
     check_native_contracts(errors)
     check_config_template(errors)
     check_docs_sanity(errors)

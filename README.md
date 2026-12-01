@@ -14,17 +14,17 @@ Bridges Android phone to any SIP server as GSM Gateway
 
 ## PJSIP 2.18 Migration (Code Stages 1–5.1 Complete — Single PJSIP Stack, INI Config & Headless Mode)
 
-The post-cleanup review found eight open issues, including XML-to-INI conversion, deployment through adb, and call audio after a playback failure. [Review findings and test results](docs/CODE_REVIEW_R4.md).
+All eight post-cleanup [R4 review findings](docs/CODE_REVIEW_R4.md) (`R4-01`..`R4-08`) have been resolved in `R4.1` with permanent regression tests and executable-script invariants.
 
 The SIP/RTP stack has been migrated to **PJSIP 2.18** (`bd4a7189`), and Stage 5.1 cleanup is complete (`linux/`, the `legacy` Gradle flavor, and the replaced legacy SIP/SDP/RTP/SRTP/STUN/G.722/GUI code have been removed after transferring useful tools and tests):
 
 - **Default audio mode (`GSM_BRIDGE`):** full bidirectional GSM↔SIP audio (`GsmAudioEngine` + `PlaybackPacer` ↔ PJSIP `GsmAudioPort` 8/16 kHz, Qualcomm HAL drain wait, early SM6150 capture start, 10-second telemetry). Diagnostic Stage 1 modes (`tone`, `loopback`, `silence`) remain selectable via `[media].stage1_audio_mode` in `gateway.ini`.
 - **Call scenarios & resilience:** RFC 3261 disconnect-cause mapping (`486`/`603`/`404`/`484`/`403`/`480`/`503`/`487`), `STATE_DISCONNECTING` + 250 ms GSM watchdog, 30 s no-provisional / 70 s answer timeouts with `183` early media, RFC 4028 Session Timers, audio-only `re-INVITE`/`UPDATE` guard (no `m=text`), hold-aware 30 s RTP inactivity watchdog, RFC 4733 DTMF deduplication, and Wi-Fi same-IP recovery.
 - **INI config, rotating logs & headless mode:** single private config `/data/user/0/com.callagent.gateway/files/config/gateway.ini` (`0600`, template in `docs/gateway.ini.example`, offline XML converter `tools/ini-from-android-xml.py`, atomic delivery via `tools/push-config.sh`), 5-mode safe atomic reload (including active-call deferral, immediate live-field updates, and local apply rollback), secret-redacted rotating logs in `files/logs/gateway.log[.1..N]`, and a minimal read-only service `MainActivity`.
-- **Verification status:** automated checks pass (`103` managed files in invariants, `3/3` Python tool tests, `2/2` Windows CTest, `3/3` Linux PJSIP CTest, `155/155` Kotlin JVM/Robolectric tests, verified debug & release APKs with `0` legacy SIP/RTP classes); final field acceptance on Poco X3 NFC + FreeSWITCH (`5.2`: 100 calls, 30 min, 72 h, 10 reboots, recovery ≤ 6 min) remains pending (`TODO`).
+- **Verification status:** automated checks pass (`104` managed files in invariants, `5/5` Python tool tests, `2/2` Windows CTest, `3/3` Linux PJSIP CTest, stub-`adb` `push-config.sh` check, `165/165` Kotlin JVM/Robolectric tests in 27 classes with 0 warnings, verified debug & release APKs with `0` legacy SIP/RTP classes); final field acceptance on Poco X3 NFC + FreeSWITCH (`5.2`: 100 calls, 30 min, 72 h, 10 reboots, recovery ≤ 6 min, plus real `adbd` `push-config.sh` and live `sip_trace`/`audio_diag`) remains pending (`TODO`).
 
 - **Подробная инструкция по сборке под телефон и установке через Magisk:** см. раздел [Build](#build).
-- **Project docs:** see `docs/STATUS.md`, `docs/PLAN.md`, `docs/ARCHITECTURE.md`, `docs/RFC_MATRIX.md`, `docs/TESTING.md`, `docs/CODE_REVIEW_2026-12-01.md`, and `docs/JOURNAL.md`.
+- **Project docs:** see `docs/STATUS.md`, `docs/PLAN.md`, `docs/ARCHITECTURE.md`, `docs/RFC_MATRIX.md`, `docs/TESTING.md`, `docs/CODE_REVIEW_2026-12-01.md`, `docs/CODE_REVIEW_R4.md`, and `docs/JOURNAL.md`.
 - **Local Windows checks (invariants + Python tool tests + native C++ host tests):** `.\tools\Dev.ps1 check`
 - **Linux / Docker build & tests (`native/Dockerfile`):**
   - `./native/build-pjsip.sh --target=linux-test`

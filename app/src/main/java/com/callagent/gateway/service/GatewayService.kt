@@ -1117,6 +1117,7 @@ class GatewayService : Service() {
         )
         GsmCallManager.agentVolumeStep = cfg.audio.agentVolStep
         GsmCallManager.setProfileOverride(cfg.audio.profile)
+        sipRuntime?.setAudioDiagEnabled(cfg.audio.audioDiag)
         GsmCallManager.configuredSimNumbers = GsmCallManager.SimNumberLookup(
             fallbackOwnNumber = cfg.gsm.ownNumber,
             slotNumbers = cfg.gsm.ownNumberBySlot
@@ -1225,7 +1226,23 @@ class GatewayService : Service() {
         val callActive = sipRuntime?.isCallActive == true
         when (val action = mgr.evaluateDiskConfig(callActive)) {
             is ConfigReloadController.Action.NoChange -> {
-                GatewayLog.d(TAG, "INI reload ($reason): no change")
+                val targetLabel = mgr.controller.deriveStatusLabel(
+                    currentLabel = configStatusLabel,
+                    hasRuntime = sipRuntime != null
+                )
+                val targetError = mgr.controller.lastError.orEmpty()
+                if (configStatusLabel != targetLabel || configErrorSummary != targetError) {
+                    configStatusLabel = targetLabel
+                    configErrorSummary = targetError
+                    GatewayLog.i(
+                        TAG,
+                        "INI reload ($reason): config status restored to $targetLabel (no restart needed)"
+                    )
+                    broadcastLog("INI reload ($reason): config status restored to $targetLabel")
+                    broadcastCurrentStatus()
+                } else {
+                    GatewayLog.d(TAG, "INI reload ($reason): no change")
+                }
             }
             is ConfigReloadController.Action.WaitForValidConfig -> {
                 val err = action.errors.joinToString("; ")

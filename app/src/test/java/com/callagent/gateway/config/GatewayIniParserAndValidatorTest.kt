@@ -6,6 +6,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 class GatewayIniParserAndValidatorTest {
 
@@ -235,5 +237,92 @@ class GatewayIniParserAndValidatorTest {
     val diff = sipPassChanged.diffKeys(base)
     assertEquals(listOf("sip.pass"), diff)
     assertFalse(diff.joinToString().contains("NewUltraSecret999"))
+  }
+
+  @Test
+  fun convertedXmlFromOfflinePythonToolPassesRealGatewayIniValidator() {
+    // R4-01 regression: real output of tools/ini-from-android-xml.py on a representative
+    // SharedPreferences gateway.xml (including out-of-range agent_vol_step=6 and legacy keys)
+    // MUST pass GatewayIniValidator.parseAndValidate() with zero errors.
+    var dir: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
+    var script: File? = null
+    while (dir != null) {
+      val candidate = File(dir, "tools/ini-from-android-xml.py")
+      if (candidate.isFile) {
+        script = candidate
+        break
+      }
+      dir = dir.parentFile
+    }
+    assertTrue("Could not locate tools/ini-from-android-xml.py from user.dir", script != null)
+
+    val tmpDir = Files.createTempDirectory("gsm2sip-xml-conv-test").toFile()
+    try {
+      val xmlFile = File(tmpDir, "gateway.xml")
+      val iniFile = File(tmpDir, "gateway.ini")
+      xmlFile.writeText(
+        """
+        <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+        <map>
+            <string name="server">172.16.10.113</string>
+            <int name="port" value="5160" />
+            <string name="user">gw01</string>
+            <string name="pass">Super#Secret;99!</string>
+            <boolean name="autoconnect" value="true" />
+            <boolean name="sip_tls" value="false" />
+            <boolean name="srtp_enabled" value="true" />
+            <boolean name="use_stun" value="true" />
+            <string name="codec">g722</string>
+            <boolean name="call_monitor" value="true" />
+            <string name="own_number">+49123123123123</string>
+            <string name="own_number_slot_0">+79001112233</string>
+            <string name="own_number_slot_1">+79004445566</string>
+            <int name="agent_vol_step" value="6" />
+            <boolean name="audio_diag" value="true" />
+            <boolean name="translit_ascii" value="true" />
+        </map>
+        """.trimIndent()
+      )
+
+      val pythonBin = listOf("python3", "python").firstOrNull { bin ->
+        try {
+          val p = ProcessBuilder(bin, "--version").redirectErrorStream(true).start()
+          p.waitFor() == 0
+        } catch (_: Exception) {
+          false
+        }
+      }
+      assertTrue("python3/python must be available in test environment", pythonBin != null)
+
+      val proc = ProcessBuilder(pythonBin!!, script!!.absolutePath, xmlFile.absolutePath, iniFile.absolutePath)
+        .redirectErrorStream(true)
+        .start()
+      val output = proc.inputStream.bufferedReader().readText()
+      val exitCode = proc.waitFor()
+      assertEquals("Converter exited with $exitCode: $output", 0, exitCode)
+      assertFalse("Converter leaked password to stdout", output.contains("Super#Secret;99!"))
+
+      val generatedIni = iniFile.readText()
+      val validated = GatewayIniValidator.parseAndValidate(generatedIni)
+      assertTrue(
+        "Generated INI failed GatewayIniValidator: $validated",
+        validated is GatewayIniValidator.Result.Valid
+      )
+      val cfg = (validated as GatewayIniValidator.Result.Valid).config
+      assertEquals("172.16.10.113", cfg.sip.server)
+      assertEquals(5160, cfg.sip.port)
+      assertEquals("gw01", cfg.sip.user)
+      assertEquals("Super#Secret;99!", cfg.sip.pass)
+      assertEquals(30000, cfg.media.rtpPortStart)
+      assertEquals(10000, cfg.media.rtpPortRange)
+      assertEquals(Stage1AudioMode.GSM_BRIDGE, cfg.media.stage1AudioMode)
+      assertEquals("", cfg.gsm.ownNumber)
+      assertEquals(mapOf(0 to "+79001112233", 1 to "+79004445566"), cfg.gsm.ownNumberBySlot)
+      assertEquals(3, cfg.audio.agentVolStep)
+      assertTrue(cfg.audio.audioDiag)
+      assertTrue(cfg.sms.translitAscii)
+    } finally {
+      tmpDir.deleteRecursively()
+    }
   }
 }

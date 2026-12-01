@@ -22,7 +22,7 @@ import xml.etree.ElementTree as ET
 from typing import Any
 
 PLACEHOLDER_SERVERS = {"callagent.pro"}
-PLACEHOLDER_NUMBERS = {"+49123123123123"}
+PLACEHOLDER_NUMBERS = {"+49123123123123", "49123123123123"}
 
 DROPPED_LEGACY_KEYS = {
     "codec": "MVP fixes codecs to PCMA/PCMU/G722 in PJSIP",
@@ -30,7 +30,9 @@ DROPPED_LEGACY_KEYS = {
     "use_stun": "NAT/STUN disabled in MVP (LAN link to FreeSWITCH)",
 }
 
-SLOT_KEY_RE = re.compile(r"^own_number_slot_([0-3])$")
+SLOT_KEY_RE = re.compile(r"^own_number_slot_([0-7])$")
+AGENT_VOL_MIN = -3
+AGENT_VOL_MAX = 3
 
 
 def read_prefs(path: str) -> dict[str, Any]:
@@ -60,6 +62,16 @@ def _clean_single_line(value: Any) -> str:
     return str(value).replace("\r", "").replace("\n", "").strip()
 
 
+def _format_ini_value(value: str) -> str:
+    """Match GatewayIniParser quoting rules so special passwords round-trip safely."""
+    if not value:
+        return ""
+    if value.startswith('"') or value != value.strip():
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return value
+
+
 def _bool_str(value: Any, default: bool = False) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -72,17 +84,31 @@ def _bool_str(value: Any, default: bool = False) -> str:
     return "true" if default else "false"
 
 
-def _int_clamped(value: Any, default: int, lo: int, hi: int) -> int:
+def _int_clamped(value: Any, default: int, lo: int, hi: int) -> tuple[int, bool]:
     try:
         n = int(value)
     except (TypeError, ValueError):
-        return default
-    return max(lo, min(hi, n))
+        return default, False
+    clamped = max(lo, min(hi, n))
+    return clamped, (clamped != n)
+
+
+def _sanitize_phone(raw: str, key: str, warnings: list[str]) -> str:
+    if not raw:
+        return ""
+    if raw in PLACEHOLDER_NUMBERS:
+        warnings.append(f"dropped placeholder {key} value")
+        return ""
+    if "*" in raw or "#" in raw:
+        warnings.append(f"dropped MMI/USSD {key} value (contains * or #)")
+        return ""
+    return raw
 
 
 def convert_prefs_to_ini(prefs: dict[str, Any]) -> tuple[str, list[str], list[str], list[str]]:
     """Convert parsed SharedPreferences dict into canonical 8-section gateway.ini text.
 
+    Every emitted section and key strictly matches GatewayIniValidator.ALLOWED_KEYS.
     Returns (ini_text, carried_keys, skipped_reasons, warnings).
     """
     carried: list[str] = []
@@ -98,15 +124,18 @@ def convert_prefs_to_ini(prefs: dict[str, Any]) -> tuple[str, list[str], list[st
         if server:
             carried.append("server")
 
-    port = _int_clamped(prefs.get("port", 5060), 5060, 1, 65535)
+    port, port_clamped = _int_clamped(prefs.get("port", 5060), 5060, 1, 65535)
     if "port" in prefs:
         carried.append("port")
+        if port_clamped:
+            warnings.append(f"clamped out-of-range port={prefs.get('port')} to {port}")
 
     user = _clean_single_line(prefs.get("user", ""))
     if user:
         carried.append("user")
 
-    password = _clean_single_line(prefs.get("pass", ""))
+    raw_pass = str(prefs.get("pass", "")).replace("\r", "").replace("\n", "")
+    password = raw_pass
     if password:
         carried.append("pass")
 
@@ -131,32 +160,31 @@ def convert_prefs_to_ini(prefs: dict[str, Any]) -> tuple[str, list[str], list[st
             if srtp_bool:
                 warnings.append("srtp_enabled=true is blocked in MVP; gateway will refuse to start until disabled")
 
-    raw_own = _clean_single_line(prefs.get("own_number", ""))
-    if raw_own in PLACEHOLDER_NUMBERS:
-        warnings.append("dropped placeholder own_number value")
-        own_number = ""
-    else:
-        own_number = raw_own
-        if own_number:
-            carried.append("own_number")
+    own_number = _sanitize_phone(_clean_single_line(prefs.get("own_number", "")), "own_number", warnings)
+    if own_number:
+        carried.append("own_number")
 
     slot_numbers: dict[int, str] = {}
     for key, val in sorted(prefs.items()):
         m = SLOT_KEY_RE.match(key)
         if not m:
             continue
-        cleaned = _clean_single_line(val)
+        cleaned = _sanitize_phone(_clean_single_line(val), key, warnings)
         if not cleaned:
-            continue
-        if cleaned in PLACEHOLDER_NUMBERS:
-            warnings.append(f"dropped placeholder {key} value")
             continue
         slot_numbers[int(m.group(1))] = cleaned
         carried.append(key)
 
-    agent_vol_step = _int_clamped(prefs.get("agent_vol_step", 0), 0, -6, 6)
+    agent_vol_step, vol_clamped = _int_clamped(
+        prefs.get("agent_vol_step", 0), 0, AGENT_VOL_MIN, AGENT_VOL_MAX
+    )
     if "agent_vol_step" in prefs:
         carried.append("agent_vol_step")
+        if vol_clamped:
+            warnings.append(
+                f"clamped legacy agent_vol_step={prefs.get('agent_vol_step')} to {agent_vol_step} "
+                f"(allowed {AGENT_VOL_MIN}..{AGENT_VOL_MAX})"
+            )
 
     audio_diag = _bool_str(prefs.get("audio_diag", False), default=False)
     if "audio_diag" in prefs:
@@ -181,12 +209,11 @@ def convert_prefs_to_ini(prefs: dict[str, Any]) -> tuple[str, list[str], list[st
         "[sip]",
         f"server = {server}",
         f"port = {port}",
-        "local_port = 5062",
         f"user = {user}",
-        f"pass = {password}",
+        f"pass = {_format_ini_value(password)}",
+        "local_port = 5062",
         f"autoconnect = {autoconnect}",
-        "reg_retry_min_sec = 15",
-        "reg_retry_max_sec = 300",
+        "registration_expires_sec = 1800",
         "",
         "[security]",
         f"sip_tls = {'true' if sip_tls_bool else 'false'}",
@@ -194,9 +221,10 @@ def convert_prefs_to_ini(prefs: dict[str, Any]) -> tuple[str, list[str], list[st
         "use_stun = false",
         "",
         "[media]",
-        "rtp_port_min = 30000",
-        "rtp_port_max = 40000",
-        "stage1_audio_mode = gsm_bridge",
+        "rtp_port_start = 30000",
+        "rtp_port_range = 10000",
+        "rtp_inactivity_timeout_sec = 30",
+        "stage1_audio_mode = gsm",
         "stage1_sip_only = false",
         "",
         "[gsm]",
@@ -205,6 +233,7 @@ def convert_prefs_to_ini(prefs: dict[str, Any]) -> tuple[str, list[str], list[st
     for slot in sorted(slot_numbers):
         lines.append(f"own_number_slot_{slot} = {slot_numbers[slot]}")
     lines.extend([
+        "dial_timeout_sec = 45",
         "",
         "[audio]",
         "profile = auto",
@@ -215,7 +244,6 @@ def convert_prefs_to_ini(prefs: dict[str, Any]) -> tuple[str, list[str], list[st
         "[sms]",
         f"sms_forward_sip = {sms_forward_sip}",
         f"translit_ascii = {translit_ascii}",
-        "allowed_senders =",
         "",
         "[logging]",
         "level = INFO",
@@ -224,6 +252,8 @@ def convert_prefs_to_ini(prefs: dict[str, Any]) -> tuple[str, list[str], list[st
         "max_files = 5",
         "",
         "[recovery]",
+        "reg_backoff_initial_sec = 15",
+        "reg_backoff_max_sec = 300",
         "screen_off_wifi_rescue = true",
         "",
     ])

@@ -19,6 +19,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.nio.ByteBuffer
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -362,5 +363,129 @@ class GsmAudioEngineLifecycleTest {
     // With permission granted BUT AppOps revoked (MODE_IGNORED) -> false (triggers RootShell repair).
     shadowAppOps.setMode(AppOpsManager.OPSTR_RECORD_AUDIO, Process.myUid(), app.packageName, AppOpsManager.MODE_IGNORED)
     assertFalse(GsmAudioEngine.isRecordAudioAllowedInProcess(app))
+  }
+
+  @Test
+  fun fatalPlaybackWorkerFailureReportsAudioErrorOnceWhileRunning() {
+    // R4-03 regression: a terminal failure in GSM-Play after start() returns true
+    // must notify listener.onAudioError() so the orchestrator tears down the call.
+    val context = RuntimeEnvironment.getApplication()
+    val errors = CopyOnWriteArrayList<String>()
+    val errorLatch = CountDownLatch(1)
+    val stoppedLatch = CountDownLatch(1)
+
+    val engine = GsmAudioEngine(
+      context = context,
+      pipe = CountingFramePipe(),
+      profile = testProfile(),
+      initAudioOverride = { true },
+      playbackLoopOverride = {
+        throw IllegalStateException("AudioTrack.play failed: status -38")
+      },
+      reAssertAppOpsOverride = {},
+      diagPostStartDelayMs = 5_000L
+    )
+    engine.listener = object : GsmAudioEngine.Listener {
+      override fun onAudioError(error: String) {
+        errors.add(error)
+        errorLatch.countDown()
+      }
+
+      override fun onAudioStopped() {
+        stoppedLatch.countDown()
+      }
+    }
+
+    assertTrue(engine.start())
+    assertTrue("Expected fatal playback error callback", errorLatch.await(2, TimeUnit.SECONDS))
+    assertEquals(1, errors.size)
+    assertTrue("Unexpected error text: ${errors[0]}", errors[0].contains("AudioTrack.play failed"))
+
+    engine.stop()
+    assertTrue("Expected onAudioStopped", stoppedLatch.await(2, TimeUnit.SECONDS))
+  }
+
+  @Test
+  fun audioDiagFlagTogglesExtraDiagnosticTelemetryLiveWhilePreservingMandatoryAudioLine() {
+    // R4-08 regression: audio_diag=false emits only mandatory AUDIO: lines; toggling
+    // audioDiagEnabled=true mid-call adds AUDIO-DIAG: lines while preserving AUDIO:;
+    // toggling back false stops AUDIO-DIAG: while keeping AUDIO:.
+    val context = RuntimeEnvironment.getApplication()
+    val emittedStats = CopyOnWriteArrayList<String>()
+    val phase1Mandatory = CountDownLatch(2)
+    val phase2Diag = CountDownLatch(1)
+    val phase3Mandatory = AtomicInteger(0)
+    val phase3Active = AtomicBoolean(false)
+    val phase3Done = CountDownLatch(2)
+    val stoppedLatch = CountDownLatch(1)
+
+    val engine = GsmAudioEngine(
+      context = context,
+      pipe = CountingFramePipe(),
+      profile = testProfile(),
+      initAudioOverride = { true },
+      playbackLoopOverride = {
+        try {
+          while (!Thread.currentThread().isInterrupted) {
+            Thread.sleep(10L)
+          }
+        } catch (_: InterruptedException) {
+        }
+      },
+      reAssertAppOpsOverride = {},
+      diagPostStartDelayMs = 5L,
+      diagFirstDelayMs = 10L,
+      diagIntervalMs = 15L,
+      initialAudioDiag = false
+    )
+    engine.listener = object : GsmAudioEngine.Listener {
+      override fun onAudioStats(stats: String) {
+        emittedStats.add(stats)
+        if (stats.startsWith("AUDIO:")) {
+          phase1Mandatory.countDown()
+          if (phase3Active.get()) {
+            phase3Mandatory.incrementAndGet()
+            phase3Done.countDown()
+          }
+        } else if (stats.startsWith("AUDIO-DIAG:")) {
+          phase2Diag.countDown()
+        }
+      }
+
+      override fun onAudioStopped() {
+        stoppedLatch.countDown()
+      }
+    }
+
+    assertTrue(engine.start())
+    try {
+      // Phase 1: audioDiagEnabled=false -> mandatory AUDIO: present, zero AUDIO-DIAG:.
+      assertTrue("Mandatory AUDIO: stats not emitted", phase1Mandatory.await(2, TimeUnit.SECONDS))
+      assertTrue(
+        "AUDIO-DIAG: must not appear when audioDiagEnabled=false: $emittedStats",
+        emittedStats.none { it.startsWith("AUDIO-DIAG:") }
+      )
+
+      // Phase 2: enable live mid-call -> AUDIO-DIAG: appears alongside AUDIO:.
+      engine.audioDiagEnabled = true
+      assertTrue("AUDIO-DIAG: not emitted after enabling live", phase2Diag.await(2, TimeUnit.SECONDS))
+      val diagLine = emittedStats.last { it.startsWith("AUDIO-DIAG:") }
+      assertTrue(diagLine.contains("profile="))
+      assertTrue(diagLine.contains("portRate=8000Hz"))
+      assertTrue(diagLine.contains("volStep="))
+
+      // Phase 3: disable live mid-call -> mandatory AUDIO: continues, no new AUDIO-DIAG:.
+      engine.audioDiagEnabled = false
+      Thread.sleep(25L) // let any in-flight tick finish
+      val countAfterDisable = emittedStats.size
+      phase3Active.set(true)
+      assertTrue("Mandatory AUDIO: stopped after disabling audioDiag", phase3Done.await(2, TimeUnit.SECONDS))
+      val tail = emittedStats.subList(countAfterDisable, emittedStats.size)
+      assertTrue("Expected mandatory AUDIO: in tail: $tail", tail.any { it.startsWith("AUDIO:") })
+      assertTrue("Unexpected AUDIO-DIAG: after disabling live: $tail", tail.none { it.startsWith("AUDIO-DIAG:") })
+    } finally {
+      engine.stop()
+      assertTrue(stoppedLatch.await(2, TimeUnit.SECONDS))
+    }
   }
 }

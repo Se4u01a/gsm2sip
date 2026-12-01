@@ -26,6 +26,7 @@ import com.callagent.gateway.rtp.RootPcmCapture
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -50,6 +51,7 @@ import kotlin.math.pow
 interface GsmAudioSession {
   var listener: GsmAudioEngine.Listener?
   var agentMuted: Boolean
+  var audioDiagEnabled: Boolean
   fun start(): Boolean
   fun stop()
 }
@@ -63,11 +65,17 @@ class GsmAudioEngine(
   private val teardownCleanupHook: (() -> Unit)? = null,
   private val openCaptureOverride: (() -> Pair<CaptureSource, Int>?)? = null,
   private val initPlaybackOverride: (() -> Boolean)? = null,
+  private val playbackLoopOverride: (() -> Unit)? = null,
+  private val reAssertAppOpsOverride: (() -> Unit)? = null,
+  private val diagPostStartDelayMs: Long = POST_START_SAFETY_DELAY_MS,
+  private val diagFirstDelayMs: Long = FIRST_STATS_DELAY_MS,
+  private val diagIntervalMs: Long = STATS_INTERVAL_MS,
   private val routeSettleDelayProvider: (Long) -> Long = { GsmCallManager.remainingRouteSettleDelayMs(it) },
   private val mixerSetupAwaitProvider: (Long) -> GsmCallManager.MixerSetupWaitResult = {
     GsmCallManager.awaitMixerSetupResult(it)
   },
-  private val dumpAudio: Boolean = false
+  private val dumpAudio: Boolean = false,
+  initialAudioDiag: Boolean = false
 ) : GsmAudioSession {
 
   interface Listener {
@@ -83,12 +91,16 @@ class GsmAudioEngine(
   @Volatile
   override var agentMuted: Boolean = false
 
+  @Volatile
+  override var audioDiagEnabled: Boolean = initialAudioDiag
+
   private enum class LifecycleState { NEW, STARTING, RUNNING, STOPPING, STOPPED }
   private enum class StopAction { NOTIFY_NOW, SPAWN_TEARDOWN, ALREADY_HANDLED }
 
   private val running = AtomicBoolean(false)
   private val stopped = AtomicBoolean(false)
   private val stopNotified = AtomicBoolean(false)
+  private val fatalErrorReported = AtomicBoolean(false)
   private val lifecycleLock = Any()
   private var lifecycleState = LifecycleState.NEW
   private val resourceLock = Any()
@@ -221,7 +233,7 @@ class GsmAudioEngine(
             false
           }
         }
-        if (!initialized && !stopped.get()) {
+        if (!initialized && !stopped.get() && fatalErrorReported.compareAndSet(false, true)) {
           listener?.onAudioError("Failed to initialize GSM audio (${profile.name})")
         }
         if (notifyNow) {
@@ -246,7 +258,9 @@ class GsmAudioEngine(
         if (!canRun) {
           false
         } else {
-          val playThread = loopThread("GSM-Play", urgentAudio = true) { playbackLoop() }
+          val playThread = loopThread("GSM-Play", urgentAudio = true) {
+            playbackLoopOverride?.invoke() ?: playbackLoop()
+          }
           val captThread = earlyCaptureThread ?: loopThread("GSM-Capt", urgentAudio = true) { captureInitAndLoop() }
           val diagThread = loopThread("GSM-Diag", urgentAudio = false) { diagnosticsLoop() }
           earlyCaptureThread = null
@@ -751,7 +765,10 @@ class GsmAudioEngine(
         copyFromDirect(directBuf, monoBuf, portFrameBytes)
         val out = processDownlinkFrame(monoBuf, silenceMono, pop.gotAudio, pop.wasEmpty, wasPlayingSilence)
         wasPlayingSilence = !pop.gotAudio
-        if (!writeRootPlaybackFrame(rPlay, out)) break
+        if (!writeRootPlaybackFrame(rPlay, out)) {
+          notifyFatalWorkerError("RootPcm playback write failed")
+          break
+        }
       }
       return
     }
@@ -770,7 +787,7 @@ class GsmAudioEngine(
       Log.i(TAG, "AudioTrack playing: routedTo=${track.routedDevice?.type} head=${track.playbackHeadPosition}")
     } catch (e: Exception) {
       Log.e(TAG, "AudioTrack.play() failed: ${e.message}", e)
-      listener?.onAudioError("AudioTrack.play failed: ${e.message}")
+      notifyFatalWorkerError("AudioTrack.play failed: ${e.message}")
       return
     }
 
@@ -1196,7 +1213,10 @@ class GsmAudioEngine(
         } catch (_: Exception) {
           -1
         }
-        if (n <= 0) return
+        if (n <= 0) {
+          notifyFatalWorkerError("RootPcm capture stream ended")
+          return
+        }
         read += n
       }
       if (!running.get()) return
@@ -1250,18 +1270,18 @@ class GsmAudioEngine(
 
   private fun diagnosticsLoop() {
     // 3-second post-start safety pass (matches RtpSession timeoutLoop).
-    if (!sleepQuiet(3_000L) || !running.get()) return
-    reAssertAppOps()
+    if (diagPostStartDelayMs > 0L && (!sleepQuiet(diagPostStartDelayMs) || !running.get())) return
+    runReAssertAppOps()
     reToggleIncallMusic()
 
     var tick = 0
     while (running.get()) {
-      val delayMs = if (tick == 0) FIRST_STATS_DELAY_MS else STATS_INTERVAL_MS
-      if (!sleepQuiet(delayMs) || !running.get()) break
+      val delayMs = if (tick == 0) diagFirstDelayMs else diagIntervalMs
+      if (delayMs > 0L && (!sleepQuiet(delayMs) || !running.get())) break
       tick++
 
       if (tick <= 2 || tick % 3 == 0) {
-        reAssertAppOps()
+        runReAssertAppOps()
       }
 
       val qStats = pipe.getQueueStats()
@@ -1296,7 +1316,52 @@ class GsmAudioEngine(
       }
       Log.i(TAG, line)
       listener?.onAudioStats(line)
+
+      if (audioDiagEnabled) {
+        val diagLine = buildAudioDiagLine(pStats)
+        Log.i(TAG, diagLine)
+        listener?.onAudioStats(diagLine)
+      }
     }
+  }
+
+  private fun runReAssertAppOps() {
+    val override = reAssertAppOpsOverride
+    if (override != null) {
+      override.invoke()
+    } else {
+      reAssertAppOps()
+    }
+  }
+
+  private fun buildAudioDiagLine(pStats: PlaybackPacer.Stats?): String {
+    val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    val audioMode = try {
+      am?.mode ?: -1
+    } catch (_: Exception) {
+      -1
+    }
+    val musicVol = try {
+      if (am != null) {
+        "${am.getStreamVolume(AudioManager.STREAM_MUSIC)}/${am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}"
+      } else {
+        "n/a"
+      }
+    } catch (_: Exception) {
+      "n/a"
+    }
+    val routedTo = try {
+      audioTrack?.routedDevice?.type?.toString() ?: "none"
+    } catch (_: Exception) {
+      "n/a"
+    }
+    val gainStr = String.format(Locale.US, "%.2f", effectivePlaybackGain())
+    val headStr = pStats?.unwrappedHeadFrames?.toString() ?: "n/a"
+    val writtenStr = pStats?.writtenFrames?.toString() ?: "n/a"
+    return "AUDIO-DIAG: profile=${profile.name} mode=$audioMode musicVol=$musicVol " +
+      "routedTo=$routedTo capRate=${captureRate}Hz portRate=${portRate}Hz ch=$playbackChannels " +
+      "gain=$gainStr volStep=${GsmCallManager.agentVolumeStep} muted=$agentMuted " +
+      "head=$headStr written=$writtenStr uplinkPushed=$uplinkPushedFrames"
   }
 
   // ── Capture source config & AudioRecord helpers ─────────────────────
@@ -1657,6 +1722,12 @@ class GsmAudioEngine(
     playDump = null
   }
 
+  private fun notifyFatalWorkerError(reason: String) {
+    if (running.get() && !stopped.get() && fatalErrorReported.compareAndSet(false, true)) {
+      listener?.onAudioError(reason)
+    }
+  }
+
   private fun notifyAudioStopped() {
     if (stopNotified.compareAndSet(false, true)) {
       listener?.onAudioStopped()
@@ -1677,9 +1748,7 @@ class GsmAudioEngine(
         // Normal teardown
       } catch (t: Throwable) {
         Log.e(TAG, "Audio worker $name crashed: ${t.message}", t)
-        if (running.get()) {
-          listener?.onAudioError("$name failed: ${t.javaClass.simpleName}: ${t.message}")
-        }
+        notifyFatalWorkerError("$name failed: ${t.javaClass.simpleName}: ${t.message}")
       }
     }, name).apply {
       isDaemon = true
@@ -1710,6 +1779,7 @@ class GsmAudioEngine(
     private const val RATE_MIN_PERCENT = 85L
     private const val SILENCE_RMS_THRESHOLD = 10
     private const val DEAD_AIR_LOG_INTERVAL_MS = 30_000L
+    private const val POST_START_SAFETY_DELAY_MS = 3_000L
     private const val FIRST_STATS_DELAY_MS = 2_000L
     private const val STATS_INTERVAL_MS = 10_000L
     private const val JOIN_TIMEOUT_MS = 400L

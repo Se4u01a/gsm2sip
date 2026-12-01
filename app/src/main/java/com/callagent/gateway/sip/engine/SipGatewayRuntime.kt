@@ -37,6 +37,7 @@ interface SipGatewayRuntime {
   fun initiateDiallerCall(number: String)
   fun setAgentMuted(muted: Boolean)
   fun setMonitorEnabled(enabled: Boolean)
+  fun setAudioDiagEnabled(enabled: Boolean) {}
 
   /**
    * Outbound SIP MESSAGE (used only by legacy stack; PJSIP MVP returns 405 and logs warning).

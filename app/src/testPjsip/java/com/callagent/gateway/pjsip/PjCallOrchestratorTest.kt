@@ -1397,6 +1397,7 @@ class PjCallOrchestratorTest {
         object : GsmAudioSession {
           @Volatile override var listener: GsmAudioEngine.Listener? = null
           @Volatile override var agentMuted: Boolean = false
+          @Volatile override var audioDiagEnabled: Boolean = false
           private val stopped = AtomicBoolean(false)
 
           override fun start(): Boolean {
@@ -1479,6 +1480,7 @@ class PjCallOrchestratorTest {
         object : GsmAudioSession {
           @Volatile override var listener: GsmAudioEngine.Listener? = null
           @Volatile override var agentMuted: Boolean = false
+          @Volatile override var audioDiagEnabled: Boolean = false
           private val stopped = AtomicBoolean(false)
 
           override fun start(): Boolean {
@@ -1684,6 +1686,261 @@ class PjCallOrchestratorTest {
     }
   }
 
+  @Test
+  fun fatalAudioWorkerErrorDuringBridgedCallTearsDownBothLegsAndLateErrorDoesNotAffectNextCall() {
+    // R4-03 regression: terminal audio worker error (e.g. AudioTrack.play() exception after start())
+    // must tear down both SIP and GSM legs instead of leaving the call stuck in BRIDGED;
+    // a late error callback from the old session must never affect a subsequent call.
+    val context = RuntimeEnvironment.getApplication()
+    val engine = TestEngine()
+    val sessions = CopyOnWriteArrayList<FakeAudioSession>()
+    val firstStarted = CountDownLatch(1)
+    val secondStarted = CountDownLatch(1)
+    val gsmHungUp = CopyOnWriteArrayList<Call>()
+    val errors = CopyOnWriteArrayList<String>()
+    val firstIdle = CountDownLatch(1)
+    val firstBridged = AtomicBoolean(false)
+
+    val bridge = PjCallOrchestrator(
+      context = context,
+      sipEngine = engine,
+      audioMode = Stage1AudioMode.GSM_BRIDGE,
+      stage1SipOnlyProvider = { false },
+      ensureAppOps = {},
+      audioStopSettleDelayMsProvider = { 0L },
+      gsmDialer = { _, _, _ -> true },
+      gsmHanger = { call -> gsmHungUp.add(call) },
+      audioSessionFactory = { rate, gen, statProvider ->
+        FakeAudioSession(
+          portRateHz = rate,
+          generation = gen,
+          streamStatProvider = statProvider,
+          onStartHook = {
+            if (sessions.size == 1) firstStarted.countDown() else secondStarted.countDown()
+          }
+        ).also { sessions.add(it) }
+      }
+    )
+    bridge.listener = object : BridgeListener {
+      override fun onStateChanged(state: BridgeState, info: String) {
+        if (state == BridgeState.BRIDGED) firstBridged.set(true)
+        if (state == BridgeState.IDLE && firstBridged.get()) firstIdle.countDown()
+      }
+
+      override fun onError(error: String) {
+        errors.add(error)
+      }
+
+      override fun onRtpStats(stats: String) = Unit
+    }
+
+    val h1 = SipCallHandle(1, 1)
+    val gsm1 = fakeCallWithState(Call.STATE_ACTIVE)
+    val h2 = SipCallHandle(2, 2)
+    val gsm2 = fakeCallWithState(Call.STATE_ACTIVE)
+
+    bridge.start()
+    try {
+      // Call 1 reaches BRIDGED and audio session 1 starts successfully.
+      bridge.onIncomingCall(SipIncomingInvite(h1, "", "", "+79991112233", null))
+      bridge.onGsmCallActive(gsm1)
+      bridge.onCallMediaActive(h1, 2, "PCMA", 8000)
+      bridge.onCallProgress(h1, SipCallProgressState.CONFIRMED, 200, "OK")
+      assertTrue("First audio session did not start", firstStarted.await(2, TimeUnit.SECONDS))
+      assertEquals(BridgeState.BRIDGED, bridge.bridgeState)
+
+      // Fatal playback worker failure fires onAudioError while call is BRIDGED.
+      val session1 = sessions[0]
+      session1.listener?.onAudioError("AudioTrack.play failed: start() status -38")
+
+      assertTrue("Call 1 did not tear down to IDLE after fatal audio error", firstIdle.await(2, TimeUnit.SECONDS))
+      assertEquals(listOf(h1), engine.hungUp)
+      assertEquals(listOf(gsm1), gsmHungUp)
+      assertTrue("Expected onError notification", errors.any { it.contains("AudioTrack.play failed") })
+      assertTrue("Audio session 1 must be stopped", session1.stopCount.get() >= 1)
+
+      // Call 2 reaches BRIDGED.
+      bridge.onIncomingCall(SipIncomingInvite(h2, "", "", "+79994445566", null))
+      bridge.onGsmCallActive(gsm2)
+      bridge.onCallMediaActive(h2, 3, "PCMA", 8000)
+      bridge.onCallProgress(h2, SipCallProgressState.CONFIRMED, 200, "OK")
+      assertTrue("Second audio session did not start", secondStarted.await(2, TimeUnit.SECONDS))
+      assertEquals(BridgeState.BRIDGED, bridge.bridgeState)
+
+      // Late error callback from old session 1 must NOT tear down or disturb call 2.
+      val errCountBefore = errors.size
+      session1.listener?.onAudioError("late error from previous session")
+      Thread.sleep(60L)
+      assertEquals(BridgeState.BRIDGED, bridge.bridgeState)
+      assertEquals(listOf(h1), engine.hungUp)
+      assertEquals(listOf(gsm1), gsmHungUp)
+      assertEquals(errCountBefore, errors.size)
+    } finally {
+      bridge.stop()
+    }
+  }
+
+  @Test
+  fun mediaConnectFailurePreBridgeAndMidCallTearsDownBothLegsInsteadOfHolding() {
+    // R4-04 regression: PJMEDIA conference connect failure must be handled distinctly from
+    // SDP hold (onCallMediaInactive) and tear down both legs both before BRIDGED and during BRIDGED.
+    val context = RuntimeEnvironment.getApplication()
+    val engine = TestEngine()
+    val gsmHungUp = CopyOnWriteArrayList<Call>()
+    val errors = CopyOnWriteArrayList<String>()
+    val idleEvents = AtomicInteger(0)
+    val firstIdle = CountDownLatch(1)
+    val secondIdle = CountDownLatch(1)
+    val secondAudioStarted = CountDownLatch(1)
+
+    val bridge = PjCallOrchestrator(
+      context = context,
+      sipEngine = engine,
+      audioMode = Stage1AudioMode.GSM_BRIDGE,
+      stage1SipOnlyProvider = { false },
+      ensureAppOps = {},
+      audioStopSettleDelayMsProvider = { 0L },
+      gsmDialer = { _, _, _ -> true },
+      gsmHanger = { call -> gsmHungUp.add(call) },
+      audioSessionFactory = { rate, gen, statProvider ->
+        FakeAudioSession(rate, gen, statProvider, onStartHook = { secondAudioStarted.countDown() })
+      }
+    )
+    bridge.listener = object : BridgeListener {
+      override fun onStateChanged(state: BridgeState, info: String) {
+        if (state == BridgeState.IDLE) {
+          val n = idleEvents.incrementAndGet()
+          if (n == 1) firstIdle.countDown()
+          if (n == 2) secondIdle.countDown()
+        }
+      }
+
+      override fun onError(error: String) {
+        errors.add(error)
+      }
+
+      override fun onRtpStats(stats: String) = Unit
+    }
+
+    val h1 = SipCallHandle(1, 1)
+    val gsm1 = fakeCallWithState(Call.STATE_ACTIVE)
+    val h2 = SipCallHandle(2, 2)
+    val gsm2 = fakeCallWithState(Call.STATE_ACTIVE)
+
+    bridge.start()
+    try {
+      // Case A: conference connect fails AFTER both legs answered, BEFORE reaching BRIDGED.
+      bridge.onIncomingCall(SipIncomingInvite(h1, "", "", "+79991112233", null))
+      bridge.onGsmCallActive(gsm1)
+      bridge.onCallProgress(h1, SipCallProgressState.CONFIRMED, 200, "OK")
+      bridge.onCallMediaConnectFailed(h1, "PJMEDIA conference connect failed (1->4 status=70004)")
+
+      assertTrue("Pre-bridge media connect failure did not tear down to IDLE", firstIdle.await(2, TimeUnit.SECONDS))
+      assertEquals(listOf(h1), engine.hungUp)
+      assertEquals(listOf(gsm1), gsmHungUp)
+      assertTrue(errors.any { it.contains("PJMEDIA conference connect failed") })
+
+      // Case B: already BRIDGED call hits conference connect failure during re-INVITE renegotiation.
+      bridge.onIncomingCall(SipIncomingInvite(h2, "", "", "+79994445566", null))
+      bridge.onGsmCallActive(gsm2)
+      bridge.onCallMediaActive(h2, 5, "PCMA", 8000)
+      bridge.onCallProgress(h2, SipCallProgressState.CONFIRMED, 200, "OK")
+      assertTrue(secondAudioStarted.await(2, TimeUnit.SECONDS))
+      assertEquals(BridgeState.BRIDGED, bridge.bridgeState)
+
+      // Stale handle h1 must be ignored.
+      bridge.onCallMediaConnectFailed(h1, "stale connect error")
+      Thread.sleep(40L)
+      assertEquals(BridgeState.BRIDGED, bridge.bridgeState)
+
+      // Active handle h2 connect failure tears down immediately (does NOT stay in BRIDGED as hold).
+      bridge.onCallMediaConnectFailed(h2, "PJMEDIA conference connect failed (1->5 status=70004)")
+      assertTrue("Mid-call media connect failure did not tear down to IDLE", secondIdle.await(2, TimeUnit.SECONDS))
+      assertEquals(listOf(h1, h2), engine.hungUp)
+      assertEquals(listOf(gsm1, gsm2), gsmHungUp)
+    } finally {
+      bridge.stop()
+    }
+  }
+
+  @Test
+  fun audioDiagFlagPropagatesToInitialAndLiveAudioSessions() {
+    // R4-08 regression: setAudioDiagEnabled() updates both the active GsmAudioSession live
+    // and the initial flag of subsequent sessions.
+    val context = RuntimeEnvironment.getApplication()
+    val engine = TestEngine()
+    val sessions = CopyOnWriteArrayList<FakeAudioSession>()
+    val firstStarted = CountDownLatch(1)
+    val secondStarted = CountDownLatch(1)
+    val firstIdle = CountDownLatch(1)
+    val bridgedOnce = AtomicBoolean(false)
+
+    val bridge = PjCallOrchestrator(
+      context = context,
+      sipEngine = engine,
+      audioMode = Stage1AudioMode.GSM_BRIDGE,
+      initialAudioDiag = false,
+      stage1SipOnlyProvider = { false },
+      ensureAppOps = {},
+      audioStopSettleDelayMsProvider = { 0L },
+      gsmDialer = { _, _, _ -> true },
+      audioSessionFactory = { rate, gen, statProvider ->
+        FakeAudioSession(
+          portRateHz = rate,
+          generation = gen,
+          streamStatProvider = statProvider,
+          onStartHook = {
+            if (sessions.size == 1) firstStarted.countDown() else secondStarted.countDown()
+          }
+        ).also { sessions.add(it) }
+      }
+    )
+    bridge.listener = object : BridgeListener {
+      override fun onStateChanged(state: BridgeState, info: String) {
+        if (state == BridgeState.BRIDGED) bridgedOnce.set(true)
+        if (state == BridgeState.IDLE && bridgedOnce.get()) firstIdle.countDown()
+      }
+
+      override fun onError(error: String) = throw AssertionError(error)
+      override fun onRtpStats(stats: String) = Unit
+    }
+
+    val h1 = SipCallHandle(1, 1)
+    val gsm1 = fakeCallWithState(Call.STATE_ACTIVE)
+    val h2 = SipCallHandle(2, 2)
+    val gsm2 = fakeCallWithState(Call.STATE_ACTIVE)
+
+    bridge.start()
+    try {
+      bridge.onIncomingCall(SipIncomingInvite(h1, "", "", "+79991112233", null))
+      bridge.onGsmCallActive(gsm1)
+      bridge.onCallMediaActive(h1, 2, "PCMA", 8000)
+      bridge.onCallProgress(h1, SipCallProgressState.CONFIRMED, 200, "OK")
+      assertTrue(firstStarted.await(2, TimeUnit.SECONDS))
+      assertFalse(sessions[0].audioDiagEnabled)
+
+      // Toggle live mid-call.
+      bridge.setAudioDiagEnabled(true)
+      assertTrue(sessions[0].audioDiagEnabled)
+
+      // End call 1 and start call 2 -> inherits updated audioDiagEnabled=true.
+      bridge.onCallEnded(SipCallEndInfo(h1, 200, "BYE"))
+      assertTrue(firstIdle.await(2, TimeUnit.SECONDS))
+
+      bridge.onIncomingCall(SipIncomingInvite(h2, "", "", "+79994445566", null))
+      bridge.onGsmCallActive(gsm2)
+      bridge.onCallMediaActive(h2, 3, "PCMA", 8000)
+      bridge.onCallProgress(h2, SipCallProgressState.CONFIRMED, 200, "OK")
+      assertTrue(secondStarted.await(2, TimeUnit.SECONDS))
+      assertTrue(sessions[1].audioDiagEnabled)
+
+      bridge.setAudioDiagEnabled(false)
+      assertFalse(sessions[1].audioDiagEnabled)
+    } finally {
+      bridge.stop()
+    }
+  }
+
   private class AsyncStopFakeAudioSession(
     val portRateHz: Int,
     val generation: Int,
@@ -1696,6 +1953,9 @@ class PjCallOrchestratorTest {
 
     @Volatile
     override var agentMuted: Boolean = false
+
+    @Volatile
+    override var audioDiagEnabled: Boolean = false
 
     private val stopped = AtomicBoolean(false)
 
@@ -1728,6 +1988,9 @@ class PjCallOrchestratorTest {
 
     @Volatile
     override var agentMuted: Boolean = false
+
+    @Volatile
+    override var audioDiagEnabled: Boolean = false
 
     val startCount = AtomicInteger(0)
     val stopCount = AtomicInteger(0)

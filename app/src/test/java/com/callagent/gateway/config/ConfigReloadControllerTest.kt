@@ -277,4 +277,59 @@ class ConfigReloadControllerTest {
     ctrl.onApplySucceeded(v3.next, v3.fingerprint)
     assertEquals("198.51.100.99", ctrl.activeConfig?.sip?.server)
   }
+
+  @Test
+  fun restoringIdenticalWorkingIniAfterInvalidEditClearsLastErrorWithoutRestart() {
+    // R4-06 regression: accept A -> reject invalid X -> restore byte-identical A
+    // must return NoChange (no SIP restart), clear lastError, and derive status OK.
+    val ctrl = ConfigReloadController()
+    val v1 = (ctrl.onConfigContent(ini(port = 5160), "fp-A", callActive = false)
+      as ConfigReloadController.Action.ApplyInitial)
+    ctrl.onApplySucceeded(v1.config, v1.fingerprint)
+    assertEquals("OK", ctrl.deriveStatusLabel("OK", hasRuntime = true))
+
+    val bad = ctrl.onConfigContent("[sip]\nserver = 10.0.0.1\nuser = u\nbogus = 1\n", "fp-bad", callActive = false)
+    assertTrue(bad is ConfigReloadController.Action.KeepActiveOnError)
+    assertNotNull(ctrl.lastError)
+    assertEquals("CONFIG_ERROR", ctrl.deriveStatusLabel("CONFIG_ERROR", hasRuntime = true))
+
+    // Restore exact byte-identical A (same fingerprint fp-A).
+    val restored = ctrl.onConfigContent(ini(port = 5160), "fp-A", callActive = false)
+    assertEquals(ConfigReloadController.Action.NoChange, restored)
+    assertNull("Restoring exact last working INI must clear lastError", ctrl.lastError)
+    assertEquals("OK", ctrl.deriveStatusLabel("CONFIG_ERROR", hasRuntime = true))
+  }
+
+  @Test
+  fun cancellingDeferredEditOrRestoringPendingIniAfterErrorRestoresAccurateStatusLabel() {
+    // R4-06 regression: deferred edit during call -> invalid edit -> restore pending B (PENDING_RELOAD)
+    // -> restore active A (clears pendingConfig and returns OK without restart).
+    val ctrl = ConfigReloadController()
+    val v1 = (ctrl.onConfigContent(ini(port = 5160), "fp-A", callActive = false)
+      as ConfigReloadController.Action.ApplyInitial)
+    ctrl.onApplySucceeded(v1.config, v1.fingerprint)
+
+    val deferred = ctrl.onConfigContent(ini(port = 5161), "fp-B", callActive = true)
+    assertTrue(deferred is ConfigReloadController.Action.DeferUntilIdle)
+    assertEquals("PENDING_RELOAD", ctrl.deriveStatusLabel("PENDING_RELOAD", hasRuntime = true))
+
+    val bad = ctrl.onConfigContent("[sip]\nserver =\nuser = u\n", "fp-bad", callActive = true)
+    assertTrue(bad is ConfigReloadController.Action.KeepActiveOnError)
+    assertNotNull(ctrl.lastError)
+    assertEquals("CONFIG_ERROR", ctrl.deriveStatusLabel("CONFIG_ERROR", hasRuntime = true))
+
+    // Restore pending B (fp-B): clears lastError and restores PENDING_RELOAD.
+    val restoredB = ctrl.onConfigContent(ini(port = 5161), "fp-B", callActive = true)
+    assertEquals(ConfigReloadController.Action.NoChange, restoredB)
+    assertNull(ctrl.lastError)
+    assertEquals(5161, ctrl.pendingConfig?.sip?.port)
+    assertEquals("PENDING_RELOAD", ctrl.deriveStatusLabel("CONFIG_ERROR", hasRuntime = true))
+
+    // Cancel deferred edit by restoring active A during the call: clears pendingConfig and returns OK.
+    val revertedA = ctrl.onConfigContent(ini(port = 5160), "fp-A", callActive = true)
+    assertEquals(ConfigReloadController.Action.NoChange, revertedA)
+    assertNull(ctrl.pendingConfig)
+    assertNull(ctrl.lastError)
+    assertEquals("OK", ctrl.deriveStatusLabel("PENDING_RELOAD", hasRuntime = true))
+  }
 }
