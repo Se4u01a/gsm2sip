@@ -488,4 +488,103 @@ class GsmAudioEngineLifecycleTest {
       assertTrue(stoppedLatch.await(2, TimeUnit.SECONDS))
     }
   }
+
+  @Test
+  fun stopReturnsImmediatelyEvenWhenCaptureCloseBlocksInAudioServer() {
+    val context = RuntimeEnvironment.getApplication()
+    val firstUplinkLatch = CountDownLatch(1)
+    val pipe = CountingFramePipe(firstUplinkLatch = firstUplinkLatch)
+    val closeEntered = CountDownLatch(1)
+    val allowCloseReturn = CountDownLatch(1)
+    val closeFinished = AtomicBoolean(false)
+    val stoppedBeforeCloseFinished = AtomicBoolean(false)
+    val stoppedCount = AtomicInteger(0)
+    val stoppedLatch = CountDownLatch(1)
+
+    val blockingCapture = object : CaptureSource {
+      override val name: String = "BLOCKING_VOICE_DOWNLINK"
+      private val closed = AtomicBoolean(false)
+      val released = AtomicBoolean(false)
+      private val readWait = CountDownLatch(1)
+
+      override fun start(): Boolean = true
+
+      override fun read(buf: ByteArray): Int {
+        if (closed.get()) return -1
+        buf[0] = 0x34
+        buf[1] = 0x12
+        if (firstUplinkLatch.count == 0L) {
+          try {
+            readWait.await(5, TimeUnit.SECONDS)
+          } catch (_: InterruptedException) {
+          }
+          return -1
+        }
+        return buf.size
+      }
+
+      override fun close() {
+        if (closed.compareAndSet(false, true)) {
+          readWait.countDown()
+          closeEntered.countDown()
+          try {
+            allowCloseReturn.await(3, TimeUnit.SECONDS)
+          } catch (_: InterruptedException) {
+          }
+          closeFinished.set(true)
+        }
+      }
+
+      override fun release() {
+        close()
+        released.set(true)
+      }
+    }
+
+    val engine = GsmAudioEngine(
+      context = context,
+      pipe = pipe,
+      profile = testProfile().copy(primeCaptureBeforePlayback = true, audioRouteSettleDelayMs = 0L),
+      openCaptureOverride = { blockingCapture to 8000 },
+      initPlaybackOverride = { true },
+      playbackLoopOverride = {
+        try {
+          while (!Thread.currentThread().isInterrupted) {
+            Thread.sleep(10L)
+          }
+        } catch (_: InterruptedException) {
+        }
+      },
+      reAssertAppOpsOverride = {},
+      diagPostStartDelayMs = 5_000L
+    )
+    engine.listener = object : GsmAudioEngine.Listener {
+      override fun onAudioStopped() {
+        if (!closeFinished.get() || !blockingCapture.released.get()) {
+          stoppedBeforeCloseFinished.set(true)
+        }
+        stoppedCount.incrementAndGet()
+        stoppedLatch.countDown()
+      }
+    }
+
+    assertTrue(engine.start())
+    assertTrue("Capture did not push first frame", firstUplinkLatch.await(2, TimeUnit.SECONDS))
+
+    val t0Ns = System.nanoTime()
+    engine.stop()
+    val elapsedMs = (System.nanoTime() - t0Ns) / 1_000_000L
+
+    assertTrue(
+      "GsmAudioEngine.stop() must return immediately off caller thread (took ${elapsedMs}ms)",
+      elapsedMs < 250L
+    )
+    assertTrue("GSM-Stop did not enter capture.close()", closeEntered.await(2, TimeUnit.SECONDS))
+    assertEquals("onAudioStopped must not fire while capture.close() is still blocked", 0, stoppedCount.get())
+
+    allowCloseReturn.countDown()
+    assertTrue("onAudioStopped did not fire after capture.close() returned", stoppedLatch.await(2, TimeUnit.SECONDS))
+    assertFalse("onAudioStopped fired before capture close/release completed", stoppedBeforeCloseFinished.get())
+    assertEquals(1, stoppedCount.get())
+  }
 }

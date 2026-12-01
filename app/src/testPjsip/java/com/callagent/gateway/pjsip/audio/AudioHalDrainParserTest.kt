@@ -81,6 +81,65 @@ class AudioHalDrainParserTest {
   }
 
   @Test
+  fun `android 15 multi-line Hal stream dump and truncated trailing earpiece thread returns true`() {
+    val dump = """
+      Output thread 0x7a11110000, name AudioOut_1D:
+        Standby: yes
+        Output devices: 0x10000 (AUDIO_DEVICE_OUT_TELEPHONY_TX)
+        Blocked in write: no
+        Hal stream dump:
+          StreamOut:
+            Sample rate: 48000
+            Standby: yes
+         12-01 18:37:19.998 CFG_EVENT_CREATE_AUDIO_PATCH: new device 0x10000 (AUDIO_DEVICE_OUT_TELEPHONY_TX)
+      Output thread 0x7a22220000, name AudioOut_25:
+        Standby: yes
+        Output devices: 0x10000 (AUDIO_DEVICE_OUT_TELEPHONY_TX)
+        Blocked in write: no
+        Hal stream dump:
+            Standby: yes
+      Output thread 0x7a33330000, name AudioOut_D:
+        Standby: no
+        Output devices: 0x1 (AUDIO_DEVICE_OUT_EARPIECE)
+    """.trimIndent()
+    assertTrue(AudioHalDrainParser.isTelephonyTxReady(dump))
+  }
+
+  @Test
+  fun `busy TELEPHONY_TX block is not masked by next thread Standby yes`() {
+    val dump = """
+      Output thread 0x7a11110000, name AudioOut_1D:
+        Standby: no
+        Output devices: 0x10000 (AUDIO_DEVICE_OUT_TELEPHONY_TX)
+        Blocked in write: no
+        Hal stream dump:
+          StreamOut:
+            Standby: no
+      Output thread 0x7a22220000, name AudioOut_D:
+        Standby: yes
+        Output devices: 0x1 (AUDIO_DEVICE_OUT_EARPIECE)
+        Blocked in write: no
+        Hal stream dump:
+          Standby: yes
+    """.trimIndent()
+    assertFalse(AudioHalDrainParser.isTelephonyTxReady(dump))
+  }
+
+  @Test
+  fun `non-TELEPHONY_TX thread mentioning TELEPHONY_TX only in patch history is ignored`() {
+    val dump = """
+      Output thread 0x7a11110000, name AudioOut_D:
+        Standby: no
+        Output devices: 0x2 (AUDIO_DEVICE_OUT_SPEAKER)
+        Blocked in write: yes
+        Hal stream dump:
+          Standby: no
+         12-01 18:37:19.998 CFG_EVENT_CREATE_AUDIO_PATCH: old device 0x10000 (AUDIO_DEVICE_OUT_TELEPHONY_TX) new device 0x2 (AUDIO_DEVICE_OUT_SPEAKER)
+    """.trimIndent()
+    assertTrue(AudioHalDrainParser.isTelephonyTxReady(dump))
+  }
+
+  @Test
   fun `describeTelephonyTxState summarizes empty, missing, and busy dumps cleanly`() {
     assertEquals("dump=empty", AudioHalDrainParser.describeTelephonyTxState("  \n"))
     assertEquals(

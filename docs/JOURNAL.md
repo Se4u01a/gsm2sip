@@ -446,3 +446,26 @@
 ### Проверки
 - `.\tools\Dev.ps1 check` — PASS (`104` файла, Python `5/5`, Windows CTest `2/2`).
 - Docker Linux `bash -n tools/push-config.sh` + функциональный прогон `tools/push-config.sh` со stub-`adb` (подтверждены вызовы `shell -T su`, `--serial`, `--no-reload`, предупреждение при сбое reload и Git-режим `100755`).
+## 2026-12-01 — Полевой хотфикс `F1`: ~4 с задержка SIP `BYE` и 18 с таймаут HAL drain на SM6150 (Android 15)
+
+### Расследование (PCAP `9b79e134` + `logcat` + `dumpsys media.audio_flinger`)
+1. **Причина ~4.0 с задержки SIP `BYE` и ~3.95 с тишины `0xd5` в RTP после отбоя GSM:**
+   - Сопоставление PCAP (`19:03:45.795` `200 OK` / `19:04:06.751` `BYE`) и лога телефона (`+0.458 s` сдвиг часов) показало, что Telecom/модем сообщил `GSM call disconnected (cause=1)` мгновенно (`19:04:02.273` ↔ `+26.14s` PCAP, сразу по окончании речи).
+   - Однако `PjCallOrchestrator.tearDown()` вызывал `audio.stop()` **до** `sipEngine.hangup(sip)`. Внутри `GsmAudioEngine.stop()` синхронно на потоке `pj-bridge` сначала сбрасывался HAL (`call_state=1` в `19:04:02.372`), а затем вызывался `initialCap?.close()` (`AudioRecord.stop()`), который в `audioserver` SM6150 блокировался на **3.92–4.05 с** (воспроизвелось на обоих звонках: `19:04:02.273 -> 19:04:06.293` и `19:16:31.294 -> 19:16:35.341`). Пока `pj-bridge` стоял в `AudioRecord.stop()`, `BYE` не отправлялся, а PJMEDIA слал пустые `0xd5` кадры в RTP.
+2. **Причина 18-секундного `Audio HAL TELEPHONY_TX drain timed out after 18000ms (dump=empty)` и 9 перезапусков `RootShell`:**
+   - Диагностический прогон `dumpsys -t 3 media.audio_flinger` на телефоне подтвердил, что оба потока `0x10000 (AUDIO_DEVICE_OUT_TELEPHONY_TX)` уже перешли в `threadLoop_standby` / `Standby: yes` ещё за ~1 с до завершения `GSM-Stop` (`19:04:05.388` и `19:16:34.312`), но в хвосте дампа поток `0x1 (AUDIO_DEVICE_OUT_EARPIECE)` (`Standby: no`) подвешивал `dumpsys` до его дефолтного 10 с таймаута.
+   - Вызов `RootShell.execForOutput("dumpsys media.audio_flinger 2>/dev/null", timeoutMs = 2_000L)` гарантированно истекал по 2 с таймауту раньше `dumpsys`, каждый раз убивая и перезапуская `su` (`gen 36..44`, `gen 45..53`), возвращая `""` (`dump=empty`) и выжигая все 18 с окна `audioStopSettleDelayMs`.
+
+### Исправления
+- `PjCallOrchestrator.kt`: в `tearDown()` вызов `sipEngine.hangup(...)` перенесён **до** `audio.stop()`, чтобы `BYE` уходил немедленно при отбое GSM; для опроса HAL drain введена команда `AUDIO_FLINGER_DUMP_CMD = "dumpsys -t 1 media.audio_flinger 2>/dev/null"` с `AUDIO_FLINGER_DUMP_TIMEOUT_MS = 3_500L` (1 с таймаут `dumpsys` возвращает уже выведенные блоки `TELEPHONY_TX` до срабатывания сторожа `RootShell`).
+- `GsmAudioEngine.kt`: `stop()` сделан строго неблокирующим на вызывающем потоке; закрытие `AudioRecord`, ожидание `initFinished`, `releaseWorkersAndResources()` (с `AudioTrack.pause()` + `flush()` до `stop()` + `release()`) и сброс HAL (`stopHalAudioImmediately()` + `restoreHalCallParams()` **после** закрытия `AudioRecord`/`AudioTrack`, чтобы не рвать голосовую сессию DSP под активными дескрипторами) перенесены в `GSM-Stop` с подробной телеметрией времени `GsmAudioEngine stopped cleanly (total=..., capClose=..., initWait=..., join=..., capRel=..., trkRel=..., hal=...)`.
+- `AudioHalDrainParser.kt`: строгий отбор блоков по заголовку `Output devices:` с `AUDIO_DEVICE_OUT_TELEPHONY_TX`, отсечение следующего потока по границе `Output|Input|Direct output|Offload|Mmap|Duplicating thread` и поддержка многострочного `Hal stream dump:` в Android 15.
+- Добавлено 6 регрессионных тестов (`AudioHalDrainParserTest` +3, `GsmAudioEngineLifecycleTest` +1, `PjCallOrchestratorTest` +2).
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`104` управляемых файла, `5/5` Python-тестов, `2/2` Windows host CTest).
+- Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `1m 6s`, **175/175** в 27 классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 предупреждений компилятора).
+- Docker `SKIP_INSTALL=1 ./build.sh release` — PASS (`BUILD SUCCESSFUL` за `47s`), пересобраны и верифицированы локальные артефакты (`zip testzip=None`, встроенный `Gateway.apk` побитно совпадает с `gateway.apk`):
+  - `gateway.apk` (`12 071 418` байт): SHA-256 `8d7bf383bc9fc3919d060374e4572412654a3a3d855e71faaa53942e905618ba`
+  - `gateway-magisk.zip` (`9 248 837` байт): SHA-256 `a451c97a84e895d4f5d43d8ea85b13885d8ac35c42f24374655187e4ce75f1ec`
+- Повторная полевая проверка на Poco X3 NFC + FreeSWITCH 1.10.12 (задержка `BYE`, разбивка `GsmAudioEngine stopped cleanly` и быстрый `Audio HAL TELEPHONY_TX ready` без перезапусков `RootShell`) ожидает установки обновлённого `gateway-magisk.zip`.

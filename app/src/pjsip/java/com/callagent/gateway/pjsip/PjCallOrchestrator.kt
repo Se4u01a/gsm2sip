@@ -83,7 +83,7 @@ class PjCallOrchestrator(
   private val ensureAppOps: () -> Unit = { GsmAudioEngine.ensureRecordAudioAppOps(context) },
   private val audioStopSettleDelayMsProvider: () -> Long = { GsmCallManager.profile.audioStopSettleDelayMs },
   private val audioFlingerDumpProvider: () -> String = {
-    RootShell.execForOutput("dumpsys media.audio_flinger 2>/dev/null", timeoutMs = 2_000L)
+    RootShell.execForOutput(AUDIO_FLINGER_DUMP_CMD, timeoutMs = AUDIO_FLINGER_DUMP_TIMEOUT_MS)
   },
   private val gsmDialer: (destination: String, outboundCid: String?, headless: Boolean) -> Boolean = { dst, cid, headless ->
     GsmCallManager.makeCall(
@@ -1381,25 +1381,28 @@ class PjCallOrchestrator(
     val audioStopFlag = activeAudioStopNotified
     activeAudioSession = null
     activeAudioStopNotified = null
-    if (audio != null) {
+    if (audio != null && audioStopFlag?.get() != true) {
       // Keep audioReady=false only if onAudioStopped() has not already fired
       // (e.g. during a failed start() that already released audio and triggered drain).
-      if (audioStopFlag?.get() != true) {
-        audioReady = false
-      }
-      try {
-        audio.stop()
-      } catch (e: Exception) {
-        Log.w(TAG, "GsmAudioSession.stop() warning: ${e.message}")
-      }
+      audioReady = false
     }
 
+    // Hang up SIP BEFORE stopping local GSM audio so BYE leaves immediately even if
+    // Android AudioRecord/AudioTrack/HAL teardown takes time on Qualcomm SM6150.
     val sip = activeSipCall
     activeSipCall = null
     if (sip != null) {
       sipEngine.hangup(sip)
     } else if (pendingSip != null) {
       sipEngine.hangup(pendingSip.handle)
+    }
+
+    if (audio != null) {
+      try {
+        audio.stop()
+      } catch (e: Exception) {
+        Log.w(TAG, "GsmAudioSession.stop() warning: ${e.message}")
+      }
     }
 
     if (pendingGsm != null) {
@@ -1491,6 +1494,8 @@ class PjCallOrchestrator(
     private const val GSM_DIAL_TIMEOUT_MS = 45_000L
     private const val GSM_WATCHDOG_INTERVAL_MS = 250L
     private const val RTP_WATCHDOG_INTERVAL_MS = 2_000L
+    internal const val AUDIO_FLINGER_DUMP_CMD = "dumpsys -t 1 media.audio_flinger 2>/dev/null"
+    internal const val AUDIO_FLINGER_DUMP_TIMEOUT_MS = 3_500L
     private const val HAL_DRAIN_POLL_INTERVAL_MS = 100L
     private const val AUDIO_READY_WAIT_TIMEOUT_MS = 30_000L
     private const val GSM_DISCONNECT_CAUSE_GRACE_MS = 500L

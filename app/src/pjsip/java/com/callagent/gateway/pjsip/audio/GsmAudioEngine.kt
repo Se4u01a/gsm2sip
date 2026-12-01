@@ -321,34 +321,46 @@ class GsmAudioEngine(
       return
     }
 
-    // Immediately release HAL incall_music and call_state before waiting for worker joins.
-    stopHalAudioImmediately()
-    restoreHalCallParams()
-
-    // Non-blocking unblock of any already-active AudioRecord/tinycap read.
-    val initialCap = synchronized(resourceLock) { capture }
-    try {
-      initialCap?.close()
-    } catch (_: Exception) {
-    }
-
+    // Never invoke AudioRecord.stop() or AudioManager.setParameters() synchronously on the
+    // caller thread (pj-bridge): on Qualcomm SM6150 AudioRecord.stop() can block in audioserver
+    // for ~4 s after GSM disconnect, which would delay SIP BYE. Run all native/HAL teardown on
+    // the dedicated GSM-Stop thread, closing AudioRecord/AudioTrack BEFORE flipping HAL
+    // call_state=1 so the DSP voice session is not torn down underneath active audio handles.
     Thread({
+      val stopStartNs = System.nanoTime()
       try {
+        // Unblock any already-active AudioRecord/tinycap read before waiting on init/workers.
+        val initialCap = synchronized(resourceLock) { capture }
+        try {
+          initialCap?.close()
+        } catch (_: Exception) {
+        }
+        val capCloseMs = (System.nanoTime() - stopStartNs) / 1_000_000L
+
         // Wait for initAudio() to finish publishing/releasing resources before tearing down.
+        val initWaitStartNs = System.nanoTime()
         try {
           initFinished.await(INIT_WAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
           Thread.currentThread().interrupt()
         }
+        val initWaitMs = (System.nanoTime() - initWaitStartNs) / 1_000_000L
 
-        releaseWorkersAndResources()
+        val relTiming = releaseWorkersAndResources()
 
         teardownCleanupHook?.invoke()
 
-        // Re-assert HAL cleanup after AudioTrack release so AudioFlinger does not
-        // hold a stale incall_music route during drain.
+        val halStartNs = System.nanoTime()
         stopHalAudioImmediately()
-        Log.i(TAG, "GsmAudioEngine stopped cleanly (gen=${pipe.generation})")
+        restoreHalCallParams()
+        val halMs = (System.nanoTime() - halStartNs) / 1_000_000L
+        val totalMs = (System.nanoTime() - stopStartNs) / 1_000_000L
+        Log.i(
+          TAG,
+          "GsmAudioEngine stopped cleanly (gen=${pipe.generation}, total=${totalMs}ms, " +
+            "capClose=${capCloseMs}ms, initWait=${initWaitMs}ms, join=${relTiming.joinMs}ms, " +
+            "capRel=${relTiming.capReleaseMs}ms, trkRel=${relTiming.trackReleaseMs}ms, hal=${halMs}ms)"
+        )
       } finally {
         synchronized(lifecycleLock) {
           lifecycleState = LifecycleState.STOPPED
@@ -668,7 +680,13 @@ class GsmAudioEngine(
     return true
   }
 
-  private fun releaseWorkersAndResources() {
+  private data class ReleaseTiming(
+    val joinMs: Long,
+    val capReleaseMs: Long,
+    val trackReleaseMs: Long
+  )
+
+  private fun releaseWorkersAndResources(): ReleaseTiming {
     closeAudioDumps()
 
     val ws: List<Thread>
@@ -684,6 +702,7 @@ class GsmAudioEngine(
     } catch (_: Exception) {
     }
 
+    val joinStartNs = System.nanoTime()
     val self = Thread.currentThread()
     for (t in ws) {
       if (t !== self) {
@@ -701,6 +720,7 @@ class GsmAudioEngine(
         }
       }
     }
+    val joinMs = (System.nanoTime() - joinStartNs) / 1_000_000L
 
     val finalCap: CaptureSource?
     val trk: AudioTrack?
@@ -713,6 +733,7 @@ class GsmAudioEngine(
 
     stopRootPcm()
 
+    val capStartNs = System.nanoTime()
     if (earlyCap != null && earlyCap !== finalCap) {
       try {
         earlyCap.release()
@@ -725,8 +746,18 @@ class GsmAudioEngine(
     } catch (e: Exception) {
       Log.w(TAG, "Capture release warning: ${e.message}")
     }
+    val capReleaseMs = (System.nanoTime() - capStartNs) / 1_000_000L
 
+    val trkStartNs = System.nanoTime()
     if (trk != null) {
+      try {
+        trk.pause()
+      } catch (_: Exception) {
+      }
+      try {
+        trk.flush()
+      } catch (_: Exception) {
+      }
       try {
         trk.stop()
       } catch (_: Exception) {
@@ -737,6 +768,8 @@ class GsmAudioEngine(
         Log.w(TAG, "AudioTrack release warning: ${e.message}")
       }
     }
+    val trackReleaseMs = (System.nanoTime() - trkStartNs) / 1_000_000L
+    return ReleaseTiming(joinMs = joinMs, capReleaseMs = capReleaseMs, trackReleaseMs = trackReleaseMs)
   }
 
   private fun cleanupPartialInit() {

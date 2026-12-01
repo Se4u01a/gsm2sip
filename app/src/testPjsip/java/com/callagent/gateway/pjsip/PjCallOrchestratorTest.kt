@@ -1976,6 +1976,86 @@ class PjCallOrchestratorTest {
     }
   }
 
+  @Test
+  fun gsmDisconnectHangsUpSipBeforeStoppingAudioSession() {
+    val context = RuntimeEnvironment.getApplication()
+    context.getSharedPreferences("gateway", Context.MODE_PRIVATE).edit()
+      .putBoolean("stage1_sip_only", false).commit()
+
+    val eventsOrder = CopyOnWriteArrayList<String>()
+    val tornDownLatch = CountDownLatch(1)
+    val audioStartedLatch = CountDownLatch(1)
+    val engine = TestEngine()
+    engine.onHangup = {
+      eventsOrder.add("SIP_HANGUP")
+    }
+
+    val bridge = PjCallOrchestrator(
+      context = context,
+      sipEngine = engine,
+      audioMode = Stage1AudioMode.GSM_BRIDGE,
+      audioSessionFactory = { rate, gen, statProvider ->
+        FakeAudioSession(
+          portRateHz = rate,
+          generation = gen,
+          streamStatProvider = statProvider,
+          onStartHook = { audioStartedLatch.countDown() },
+          onStopHook = { eventsOrder.add("AUDIO_STOP") }
+        )
+      },
+      ensureAppOps = {},
+      audioStopSettleDelayMsProvider = { 0L },
+      gsmDialer = { _, _, _ -> true },
+      gsmAnswerer = {},
+      gsmRejecter = {},
+      gsmHanger = {},
+      gsmWatchdogIntervalMs = 0L,
+      rtpWatchdogIntervalMs = 0L
+    )
+    bridge.listener = object : BridgeListener {
+      override fun onStateChanged(state: BridgeState, info: String) {
+        if (state == BridgeState.IDLE && info.contains("disconnected")) {
+          tornDownLatch.countDown()
+        }
+      }
+
+      override fun onError(error: String) = throw AssertionError(error)
+      override fun onRtpStats(stats: String) = Unit
+    }
+
+    val handle = SipCallHandle(1, 91)
+    val gsm = fakeCallWithState(Call.STATE_ACTIVE)
+    bridge.start()
+    try {
+      bridge.onIncomingCall(SipIncomingInvite(handle, "", "", "+79991234567", null))
+      bridge.onGsmCallActive(gsm)
+      bridge.onCallMediaActive(handle, 2, "PCMA", 8000)
+      bridge.onCallProgress(handle, SipCallProgressState.CONFIRMED, 200, "OK")
+      assertTrue("Audio session did not start", audioStartedLatch.await(2, TimeUnit.SECONDS))
+
+      setFakeCallState(gsm, Call.STATE_DISCONNECTED)
+      bridge.onGsmCallStateChanged(gsm, Call.STATE_DISCONNECTED)
+      assertTrue("Call did not tear down", tornDownLatch.await(2, TimeUnit.SECONDS))
+    } finally {
+      bridge.stop()
+    }
+
+    assertEquals(listOf("SIP_HANGUP", "AUDIO_STOP"), eventsOrder)
+    assertEquals(listOf(handle), engine.hungUp)
+  }
+
+  @Test
+  fun defaultAudioFlingerDumpCommandUsesBoundedDumpsysTimeoutShorterThanRootShellTimeout() {
+    assertTrue(
+      "Expected bounded dumpsys timeout (-t 1) in '${PjCallOrchestrator.AUDIO_FLINGER_DUMP_CMD}'",
+      PjCallOrchestrator.AUDIO_FLINGER_DUMP_CMD.contains("dumpsys -t 1 media.audio_flinger")
+    )
+    assertTrue(
+      "RootShell timeout (${PjCallOrchestrator.AUDIO_FLINGER_DUMP_TIMEOUT_MS}ms) must exceed dumpsys -t 1",
+      PjCallOrchestrator.AUDIO_FLINGER_DUMP_TIMEOUT_MS >= 3_000L
+    )
+  }
+
   private class FakeAudioSession(
     val portRateHz: Int,
     val generation: Int,
@@ -2020,6 +2100,7 @@ class PjCallOrchestratorTest {
     val rejected = CopyOnWriteArrayList<Pair<SipCallHandle, Int>>()
     var onMakeCall: ((targetNumber: String, callerNumber: String?) -> SipCallHandle?)? = null
     var onStreamStats: ((SipCallHandle) -> SipStreamStats?)? = null
+    var onHangup: ((SipCallHandle) -> Unit)? = null
 
     override var listener: SipEngine.Listener? = null
     override val username = "gateway"
@@ -2032,6 +2113,7 @@ class PjCallOrchestratorTest {
 
     override fun hangup(handle: SipCallHandle, statusCode: Int, reason: String) {
       hungUp.add(handle)
+      onHangup?.invoke(handle)
     }
 
     override fun sendRinging(handle: SipCallHandle) {

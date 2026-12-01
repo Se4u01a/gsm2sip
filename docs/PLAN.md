@@ -343,3 +343,22 @@
   - Docker Linux `ctest --test-dir native/build-linux --output-on-failure` — PASS (`3/3` за `1.65 s`), `bash -n build.sh tools/push-config.sh` OK, `git ls-files -s` подтверждает `100755`, функциональный прогон `tools/push-config.sh` со stub-`adb` подтвердил единый root-shell через stdin `su -c sh` и обработку `--serial`/`--no-reload`;
   - Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `57s`, `165/165` в 27 классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 предупреждений компилятора);
   - верификация `app-pjsip-debug.apk` (`13M`) и `app-pjsip-release.apk` (`12M`): `android:extractNativeLibs=false`, `zipalign -c 4` OK, `lib/arm64-v8a/{libpjsua2.so,libc++_shared.so}`, `0` legacy SIP/RTP/STUN/codec классов в DEX; `magisk/` и `native/.deps/pjproject` не изменены.
+---
+
+## Полевой хотфикс после `v1.5.0-rc.1` (SM6150 / LineageOS Android 15)
+
+### F1. Мгновенный SIP `BYE` при отбое GSM, неблокирующий `GsmAudioEngine.stop()` и ограниченный `dumpsys -t 1` для HAL drain
+- **Статус:** `DONE`
+- **Зависимости:** `R4.1`, `v1.5.0-rc.1`
+- **Цель:** устранить две задержки завершения вызова, подтверждённые по реальному PCAP (`9b79e134`) и `logcat`/`dumpsys` на Xiaomi Poco X3 NFC (SM6150, LineageOS Android 15):
+  1. **~4.0 с задержка SIP `BYE` и ~3.95 с тишины `0xd5` в RTP после отбоя GSM:** `PjCallOrchestrator.tearDown()` вызывал `audio.stop()` до `sipEngine.hangup(sip)`, а `GsmAudioEngine.stop()` синхронно выполнял `stopHalAudioImmediately()` (`call_state=1`), `restoreHalCallParams()` и `AudioRecord.stop()` на потоке `pj-bridge`, где `AudioRecord.stop()` в `audioserver` SM6150 блокировался на ~3.9–4.0 с.
+  2. **18-секундный таймаут `Audio HAL TELEPHONY_TX drain timed out after 18000ms (dump=empty)` с 9 перезапусками `RootShell` (`su`):** `dumpsys media.audio_flinger` без `-t` зависал на хвостовом потоке `EARPIECE` сверх 2 с таймаута `RootShell`, возвращая пустой вывод, несмотря на то что `AUDIO_DEVICE_OUT_TELEPHONY_TX` уже ушёл в `Standby: yes`.
+- **Изменения:**
+  - `PjCallOrchestrator.kt`: в `tearDown()` отправка `sipEngine.hangup(...)` выполняется **до** `audio.stop()`; команда опроса `audioFlingerDumpProvider` заменена на `AUDIO_FLINGER_DUMP_CMD = "dumpsys -t 1 media.audio_flinger 2>/dev/null"` с `AUDIO_FLINGER_DUMP_TIMEOUT_MS = 3_500L` (таймаут `dumpsys` меньше таймаута `RootShell`, `su` больше не перезапускается).
+  - `GsmAudioEngine.kt`: `stop()` сделан строго неблокирующим для вызывающего потока (`pj-bridge`) — закрытие `AudioRecord`, ожидание `initFinished`, освобождение рабочих потоков и `AudioTrack` (`pause()` + `flush()` + `stop()` + `release()`) и последующий сброс HAL (`stopHalAudioImmediately()` + `restoreHalCallParams()`, строго **после** закрытия `AudioRecord`/`AudioTrack`) выполняются в фоновом потоке `GSM-Stop`; добавлена подробная разбивка времени в лог `GsmAudioEngine stopped cleanly (total=..., capClose=..., initWait=..., join=..., capRel=..., trkRel=..., hal=...)`.
+  - `AudioHalDrainParser.kt`: строгая фильтрация блоков по строке заголовка `Output devices:` с `AUDIO_DEVICE_OUT_TELEPHONY_TX` (без ложных срабатываний на `CFG_EVENT_CREATE_AUDIO_PATCH`), обрезка блока по границе следующего `Output|Input|Direct output|Offload|Mmap|Duplicating thread` и поддержка многострочного формата Android 15 внутри `Hal stream dump:` (`Standby: yes/no`).
+  - Регрессионные автотесты (+6 Kotlin/Robolectric): `AudioHalDrainParserTest` (+3: `9/9`), `GsmAudioEngineLifecycleTest` (+1: `8/8`), `PjCallOrchestratorTest` (+2: `31/31`).
+- **Критерии приёмки (выполнено):**
+  - `.\tools\Dev.ps1 check` — PASS (`104` управляемых файла, `5/5` Python-тестов, `2/2` Windows host CTest);
+  - Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `1m 6s`, **175/175** в 27 классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 новых предупреждений);
+  - Docker `SKIP_INSTALL=1 ./build.sh release` — PASS, пересобраны и верифицированы локальные `gateway.apk` и `gateway-magisk.zip`.
