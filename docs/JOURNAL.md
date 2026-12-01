@@ -315,3 +315,12 @@
   - `testLegacyDebugUnitTest`: **87/87**;
   - собраны `app-pjsip-debug.apk` и `app-legacy-debug.apk`.
 - Верификация `app-pjsip-debug.apk` в Docker: `android:extractNativeLibs=false`, `zipalign -c -v 4` OK, `lib/arm64-v8a/{libpjsua2.so,libc++_shared.so}`, `dexdump` подтвердил наличие Stage 4 классов и `0` legacy SIP/RTP классов.
+
+## 2026-12-01 — R3: ревью проекта на ошибки без исправления рабочего кода
+
+- Подготовлен [CODE_REVIEW_2026-12-01.md](CODE_REVIEW_2026-12-01.md) для исходников `636014f`: 8 замечаний (2 × P1, 6 × P2). Аудит кибербезопасности не выполнялся.
+- P1: очистка root-shell блокируется в `BufferedReader.close()` до `process.destroy()`; выбор исходящей SIM читает старые preferences вместо INI.
+- P2: звонок остаётся `BRIDGED` при отказе аудио; несериализованные применения INI теряют более свежую правку; pending GSM при HAL drain считается `IDLE` и не очищается при остановке; chmod наблюдаемого каталога создаёт собственное reload-событие; смешанные INI-правки откладывают также live-поля; уменьшение лимита логов сохраняет слишком большие архивы.
+- Фактически запущено: Windows `.\tools\Dev.ps1 check` — PASS (96 файлов до отчёта, 97 после, 2/2 host CTest); Docker `cmake --build native/build-linux && ctest --test-dir native/build-linux --output-on-failure` — PASS (3/3, 1.62 s); Docker `./gradlew testPjsipDebugUnitTest --rerun testLegacyDebugUnitTest --rerun --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL in 45s`, 145/145 pjsip, 87/87 legacy, 0 failures/errors/skipped). Первый Gradle-запуск был `UP-TO-DATE`, поэтому тестовые задачи принудительно повторены.
+- Дополнительные диагностические пробы из игнорируемого `build/review/`: 8/8 JVM/Robolectric (`BUILD SUCCESSFUL in 35s`) и 3/3 повтора Linux/inotify. Их assertions подтверждают наличие дефектов; исправлений и регрессионных тестов исправленного поведения в этой задаче нет.
+- Обновлены PLAN, STATUS, TESTING и README. Рабочие Kotlin/C++/скрипты, защищённые зоны и два исходных незакоммиченных файла ТЗ не изменялись. Устройство и FreeSWITCH не использовались; APK/PJSIP Android заново не собирались; полевые проверки R3 остаются открытыми.

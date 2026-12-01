@@ -22,6 +22,7 @@ Stages 1–4 of migrating the SIP/RTP stack to **PJSIP 2.18** (`bd4a7189`) are i
 
 - **Подробная инструкция по сборке под телефон и установке через Magisk:** см. раздел [Build](#build).
 - **Project docs:** see `docs/STATUS.md`, `docs/PLAN.md`, `docs/ARCHITECTURE.md`, `docs/RFC_MATRIX.md`, `docs/TESTING.md`, and `docs/JOURNAL.md`.
+- **Code review (2026-12-01):** [8 open correctness findings](docs/CODE_REVIEW_2026-12-01.md) (2 × P1, 6 × P2); existing automated suites pass, fixes and device verification remain pending.
 - **Local Windows checks (invariants + native C++ host tests):** `.\tools\Dev.ps1 check`
 - **Linux / Docker build & tests (`native/Dockerfile`):**
   - `./native/build-pjsip.sh --target=linux-test`
