@@ -116,6 +116,7 @@ class MainActivity : Activity() {
     val bootLaunch = intent?.getBooleanExtra(GatewayService.EXTRA_BOOT_LAUNCH, false) == true
     if (bootLaunch) {
       bootLaunchBackgrounding = true
+      GatewayService.startFromConfig(this, bootLaunch = true)
       moveTaskToBack(true)
       return
     }

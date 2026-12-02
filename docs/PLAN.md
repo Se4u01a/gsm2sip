@@ -391,3 +391,18 @@
   - Docker `sh -n magisk/service.sh` — PASS;
   - Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `1m 1s`, **187/187** в 28 классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 новых предупреждений);
   - Docker `SKIP_INSTALL=1 ./build.sh release` — PASS (`47s`), пересобраны и верифицированы локальные `gateway.apk` и `gateway-magisk.zip` (внутри `service.sh` с `set_default_dialer`).
+
+### F4. Zero-touch автостарт шлюза после установки/перезагрузки Magisk и автоинициализация `files/` для автодеплоя
+- **Статус:** `DONE`
+- **Зависимости:** `F3`
+- **Цель:** устранить блокировку автоматического деплоя (`ERROR: /data/user/0/com.callagent.gateway/files does not exist (launch app once first)`) на свежеустановленном Magisk-модуле: приложение должно автоматически запускаться в фоне при загрузке (включая первую загрузку после установки, когда Android держит пакет в `FLAG_STOPPED` и не доставляет `BOOT_COMPLETED` в `BootReceiver`), нативно создавать `files/`, `files/config/`, `files/logs/` и поднимать `GatewayService` без ручного касания экрана.
+- **Изменения:**
+  - `magisk/service.sh`: добавлена функция `autostart_gateway()` сразу после `set_default_dialer` и в отложенном проходе `sleep 45`: уважает `[sip] autoconnect = false` в уже существующем `gateway.ini` (чистый POSIX `sh`-парсер без `awk`), пропускает повторный старт при уже работающем `GatewayService` и существующем `files/`, запускает `am start --user 0 -n "$PKG/.MainActivity" --ez boot_launch true` (до 5 попыток, снимая `FLAG_STOPPED` и запуская сервис из TOP-состояния с `PROCESS_CAPABILITY_FOREGROUND_MICROPHONE`), имеет fallback на `am start-foreground-service` и аварийное pre-create `files/config/` с `UID:GID` от `/data/user/0/$PKG`, `chmod 0700` и `restorecon -R`.
+  - `tools/push-config.sh`: при отсутствии `${FILES_DIR}` (если `/data/user/0/${PKG}` существует, т.е. пакет установлен) запускает `am start --user 0 -n "${PKG}/.MainActivity" --ez boot_launch true` с ожиданием до 5 с и fallback-созданием `${FILES_DIR}`; при reload запускает `MainActivity --ez boot_launch true`, если `GatewayService` ещё не запущен.
+  - `MainActivity.kt` + `GatewayService.kt`: `onNewIntent(boot_launch=true)` также вызывает `GatewayService.startFromConfig(this, bootLaunch = true)` до `moveTaskToBack(true)`; в `GatewayService.onStartCommand()` ветки `ACTION_APPLY_CONFIG` и `ACTION_RELOAD_CONFIG` вызывают `startForeground(activeNotificationId(), buildNotification(notifState))` до `handleIniReloadEvent(...)` (защита от `ForegroundServiceDidNotStartInTimeException` при холодном reload).
+  - Регрессионный тест (+1): `ServiceMainActivityTest.onNewIntentWithBootLaunchStartsGatewayServiceAndStaysBackground` (`9/9`).
+- **Критерии приёмки (выполнено):**
+  - `.\tools\Dev.ps1 check` — PASS (`106` управляемых файлов, `5/5` Python-тестов, `2/2` Windows host CTest);
+  - Docker `sh -n magisk/service.sh && bash -n tools/push-config.sh` + функциональный тест POSIX-парсера `autoconnect` под `/bin/sh` и stub-`adb` тест `tools/push-config.sh` — PASS;
+  - Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `55s`, **188/188** в 28 классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 новых предупреждений);
+  - Docker `SKIP_INSTALL=1 ./build.sh release` — PASS (`44s`), пересобраны и верифицированы локальные `gateway.apk` и `gateway-magisk.zip` (внутри `service.sh` с `set_default_dialer` и `autostart_gateway`).

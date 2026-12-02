@@ -84,15 +84,32 @@ echo "Installing atomically into ${CFG_PATH} (0600, app UID:GID, SELinux restore
 run_adb shell -T su <<'EOF'
 set -e
 PKG="com.callagent.gateway"
-FILES_DIR="/data/user/0/${PKG}/files"
+APP_DIR="/data/user/0/${PKG}"
+FILES_DIR="${APP_DIR}/files"
 CFG_DIR="${FILES_DIR}/config"
 CFG_PATH="${CFG_DIR}/gateway.ini"
 STAGE_PATH="/data/local/tmp/gsm2sip_gateway.ini.stage"
 
-if [ ! -d "${FILES_DIR}" ]; then
-  echo "ERROR: App files dir ${FILES_DIR} does not exist (launch app once first)" >&2
+if [ ! -d "${APP_DIR}" ]; then
+  echo "ERROR: App data dir ${APP_DIR} does not exist (package ${PKG} is not installed)" >&2
   rm -f "${STAGE_PATH}"
   exit 1
+fi
+
+if [ ! -d "${FILES_DIR}" ]; then
+  echo "App files dir ${FILES_DIR} missing — launching ${PKG} headless to initialize ..." >&2
+  am start --user 0 -n "${PKG}/.MainActivity" --ez boot_launch true >/dev/null 2>&1 || true
+  for _i in 1 2 3 4 5; do
+    [ -d "${FILES_DIR}" ] && break
+    sleep 1
+  done
+  if [ ! -d "${FILES_DIR}" ]; then
+    UIDGID=$(stat -c '%u:%g' "${APP_DIR}")
+    mkdir -p "${FILES_DIR}"
+    chown "${UIDGID}" "${FILES_DIR}"
+    chmod 0700 "${FILES_DIR}"
+    restorecon "${FILES_DIR}" 2>/dev/null || true
+  fi
 fi
 
 UIDGID=$(stat -c '%u:%g' "${FILES_DIR}")
@@ -115,8 +132,13 @@ if [[ "${TRIGGER_RELOAD}" -eq 1 ]]; then
   echo "Triggering explicit reload intent (complementing FileObserver) ..."
   run_adb shell -T su <<'EOF' || echo "WARN: reload intent failed" >&2
 PKG="com.callagent.gateway"
-am start-foreground-service -n "${PKG}/.service.GatewayService" -a "com.callagent.gateway.RELOAD_CONFIG" >/dev/null 2>&1 \
-  || am startservice -n "${PKG}/.service.GatewayService" -a "com.callagent.gateway.RELOAD_CONFIG" >/dev/null 2>&1
+if dumpsys activity services "${PKG}/.service.GatewayService" 2>/dev/null | grep -q "ServiceRecord{"; then
+  am start-foreground-service --user 0 -n "${PKG}/.service.GatewayService" -a "com.callagent.gateway.RELOAD_CONFIG" >/dev/null 2>&1 \
+    || am startservice --user 0 -n "${PKG}/.service.GatewayService" -a "com.callagent.gateway.RELOAD_CONFIG" >/dev/null 2>&1
+else
+  am start --user 0 -n "${PKG}/.MainActivity" --ez boot_launch true >/dev/null 2>&1 \
+    || am start-foreground-service --user 0 -n "${PKG}/.service.GatewayService" -a "com.callagent.gateway.START" --ez boot_launch true >/dev/null 2>&1
+fi
 EOF
 fi
 

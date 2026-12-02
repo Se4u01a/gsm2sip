@@ -178,6 +178,108 @@ set_default_dialer() {
 
 set_default_dialer
 
+# ── Auto-start gateway headless on boot (including fresh install) ─
+# On a fresh Magisk priv-app install, Android leaves the package in
+# FLAG_STOPPED so BOOT_COMPLETED is never delivered to BootReceiver and
+# /data/user/0/$PKG/files does not exist until the app runs once.
+# Launching MainActivity via root `am start --user 0 --ez boot_launch true`
+# clears FLAG_STOPPED, lets the app natively create files/config/logs with
+# exact UID:GID and SELinux MCS context, starts GatewayService in TOP state
+# (granting PROCESS_CAPABILITY_FOREGROUND_MICROPHONE), and immediately moves
+# the Activity to the background so automated config deploy works zero-touch.
+autostart_gateway() {
+    pm path "$PKG" >/dev/null 2>&1 || return 0
+
+    _files_dir="/data/user/0/$PKG/files"
+    _ini="$_files_dir/config/gateway.ini"
+    if [ -d "$_files_dir" ] && [ -f "$_ini" ]; then
+        _in_sip=0
+        _ac=""
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            _line=$(printf '%s' "$_line" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            case "$_line" in
+                ''|'#'*|';'*) continue ;;
+                '['*']')
+                    _sec=$(printf '%s' "$_line" | tr '[:upper:]' '[:lower:]')
+                    if [ "$_sec" = "[sip]" ]; then
+                        _in_sip=1
+                    else
+                        _in_sip=0
+                    fi
+                    continue
+                    ;;
+            esac
+            if [ "$_in_sip" = "1" ]; then
+                _low=$(printf '%s' "$_line" | tr '[:upper:]' '[:lower:]')
+                case "$_low" in
+                    autoconnect=*|autoconnect\ *|autoconnect\	*)
+                        _ac=$(printf '%s' "${_low#*=}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+                        break
+                        ;;
+                esac
+            fi
+        done < "$_ini"
+        case "$_ac" in
+            false|0|no|off)
+                log -t "$TAG" "Autostart: skipped (autoconnect=$_ac in gateway.ini)"
+                return 0
+                ;;
+        esac
+    fi
+
+    if [ -d "$_files_dir" ] && \
+       dumpsys activity services "$PKG/.service.GatewayService" 2>/dev/null | grep -q "ServiceRecord{"; then
+        log -t "$TAG" "Autostart: GatewayService already running"
+        return 0
+    fi
+
+    _started=1
+    for _i in 1 2 3 4 5; do
+        am start --user 0 -n "$PKG/.MainActivity" --ez boot_launch true >/dev/null 2>&1
+        sleep 2
+        if [ -d "$_files_dir" ] && \
+           dumpsys activity services "$PKG/.service.GatewayService" 2>/dev/null | grep -q "ServiceRecord{"; then
+            _started=0
+            break
+        fi
+    done
+
+    if [ "$_started" != "0" ]; then
+        am start-foreground-service --user 0 -n "$PKG/.service.GatewayService" \
+            -a "com.callagent.gateway.START" --ez boot_launch true >/dev/null 2>&1 \
+            || am startservice --user 0 -n "$PKG/.service.GatewayService" \
+            -a "com.callagent.gateway.START" --ez boot_launch true >/dev/null 2>&1
+        sleep 2
+        if [ -d "$_files_dir" ] && \
+           dumpsys activity services "$PKG/.service.GatewayService" 2>/dev/null | grep -q "ServiceRecord{"; then
+            _started=0
+        fi
+    fi
+
+    # Safety net: if ActivityManager deferred app launch on early boot, ensure
+    # files/ and files/config/ exist with the app's exact UID:GID so remote
+    # automated config deployment never fails on missing files/.
+    if [ ! -d "$_files_dir" ] && [ -d "/data/user/0/$PKG" ]; then
+        _uidgid=$(stat -c '%u:%g' "/data/user/0/$PKG" 2>/dev/null)
+        if [ -n "$_uidgid" ]; then
+            mkdir -p "$_files_dir/config"
+            chown -R "$_uidgid" "$_files_dir"
+            chmod 0700 "$_files_dir" "$_files_dir/config"
+            restorecon -R "$_files_dir" 2>/dev/null || true
+            log -t "$TAG" "Autostart: pre-created $_files_dir ($_uidgid)"
+        fi
+    fi
+
+    if [ "$_started" = "0" ]; then
+        log -t "$TAG" "Autostart: GatewayService started (files/ ready)"
+    else
+        log -t "$TAG" "Autostart: GatewayService start unconfirmed (files_dir=$([ -d "$_files_dir" ] && echo ok || echo missing))"
+    fi
+    return $_started
+}
+
+autostart_gateway
+
 # ── No outgoing SMS rate limit ────────────────────────
 # SmsUsageMonitor stops an app that is not the default SMS app after 30
 # messages in 30 minutes and asks the user to confirm — a dialog nobody is
@@ -223,10 +325,12 @@ silence_messages && log -t "$TAG" "Silenced notifications: $MSGS"
 
 # Again once roles have settled.  On a fresh module install or cold boot,
 # RoleService may re-evaluate roles (putting POST_NOTIFICATIONS back on the
-# SMS app or resetting ROLE_DIALER during package scan), so re-assert both.
+# SMS app or resetting ROLE_DIALER during package scan), so re-assert both
+# and ensure GatewayService is up.
 (
     sleep 45
     set_default_dialer
+    autostart_gateway
     silence_messages && log -t "$TAG" "Silenced notifications (second pass): $MSGS"
 ) &
 ) &

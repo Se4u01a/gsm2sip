@@ -550,8 +550,14 @@ class GatewayService : Service() {
                     reconnect()
                 }
             }
-            ACTION_APPLY_CONFIG -> handleIniReloadEvent(reason = "apply-intent")
-            ACTION_RELOAD_CONFIG -> handleIniReloadEvent(reason = "reload-intent")
+            ACTION_APPLY_CONFIG -> {
+                startForeground(activeNotificationId(), buildNotification(notifState))
+                handleIniReloadEvent(reason = "apply-intent")
+            }
+            ACTION_RELOAD_CONFIG -> {
+                startForeground(activeNotificationId(), buildNotification(notifState))
+                handleIniReloadEvent(reason = "reload-intent")
+            }
             ACTION_SMS_SEND -> {
                 startForeground(activeNotificationId(), buildNotification(notifState))
                 dispatchOutbox()

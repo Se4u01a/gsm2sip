@@ -515,3 +515,25 @@
   - `gateway.apk` (`12 075 514` байт): SHA-256 `acc31b73265bef7e0731de9035cbb1c423af5e9134adc0475eeef162b56b316e`
   - `gateway-magisk.zip` (`9 253 198` байт): SHA-256 `55a220daa6971ae292b0a2afdeceb35a9be8e3858ce4a07e12fe7128096217f4`
 - Полевая проверка на Poco X3 NFC (свежая установка `gateway-magisk.zip` + перезагрузка и запуск без роли Default Dialer) ожидает установки обновлённого `gateway-magisk.zip`.
+
+## 2026-12-02 — `F4`: Zero-touch автостарт после установки Magisk и автоинициализация `files/` для автоматического деплоя
+
+### Причина проблемы
+После свежей установки `gateway-magisk.zip` и перезагрузки Android помечает новый системный пакет `com.callagent.gateway` флагом `FLAG_STOPPED` (`stopped=true`) до первого явного запуска. Из-за этого:
+1. Android не доставляет `ACTION_BOOT_COMPLETED` в `BootReceiver`, и приложение вообще не стартует после установки/перезагрузки.
+2. Каталог `/data/user/0/com.callagent.gateway/files` создаётся только при первом обращении приложения к `context.filesDir`, поэтому автоматический SSH/ADB-деплой `gateway.ini` падал с `ERROR: /data/user/0/com.callagent.gateway/files does not exist (launch app once first)`.
+
+### Исправления
+- `magisk/service.sh`: добавлена `autostart_gateway()` сразу после `set_default_dialer` и повторно в `sleep 45` (чистый POSIX `sh`-проверщик `[sip] autoconnect = false`, проверка `dumpsys activity services`, до 5 попыток `am start --user 0 -n "$PKG/.MainActivity" --ez boot_launch true` для снятия `FLAG_STOPPED` и нативного создания `files/`/`config/`/`logs/` + запуска `GatewayService` в TOP-состоянии, fallback на `am start-foreground-service`, и аварийное создание `files/config/` с `UID:GID` от `/data/user/0/$PKG`, `0700` и `restorecon -R`).
+- `tools/push-config.sh`: автоинициализация отсутствующего `files/` через `am start --user 0` (до 5 с ожидания) + fallback `mkdir`/`chown`/`0700`/`restorecon` (отказ только если сам `/data/user/0/$PKG` отсутствует); при reload запуск `MainActivity --ez boot_launch true`, если `GatewayService` ещё не запущен.
+- `MainActivity.kt` + `GatewayService.kt`: `onNewIntent(boot_launch=true)` вызывает `GatewayService.startFromConfig(..., bootLaunch = true)`; `ACTION_APPLY_CONFIG`/`ACTION_RELOAD_CONFIG` вызывают `startForeground(...)` перед `handleIniReloadEvent(...)`.
+- Добавлен регрессионный тест `ServiceMainActivityTest.onNewIntentWithBootLaunchStartsGatewayServiceAndStaysBackground` (`9/9`).
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`106` управляемых файлов, `5/5` Python-тестов, `2/2` Windows host CTest).
+- Docker `sh -n magisk/service.sh && bash -n tools/push-config.sh` + функциональный тест POSIX-парсера `autoconnect` под `/bin/sh` (`got_a=true`, `got_b=false`) и stub-`adb` тест `tools/push-config.sh` — PASS.
+- Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `55s`, **188/188** в 28 классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 новых предупреждений).
+- Docker `SKIP_INSTALL=1 ./build.sh release` — PASS (`BUILD SUCCESSFUL` за `44s`), пересобраны и верифицированы локальные артефакты (`zip testzip=None`, встроенный `Gateway.apk` совпадает с `gateway.apk`, встроенный `service.sh` содержит `set_default_dialer` и `autostart_gateway`):
+  - `gateway.apk` (`12 075 514` байт): SHA-256 `2aacd5961f90aec1ce856e55b48a69d018dc4b1fb557ba160002420d750c6380`
+  - `gateway-magisk.zip` (`9 254 346` байт): SHA-256 `813cbb6c486a2f2b90e3ff3760b17f3028211c7f522c4c5342e725b43cc2ee29`
+- Полевая проверка на Poco X3 NFC (чистая установка `gateway-magisk.zip` + перезагрузка + автоматический SSH-деплой `gateway.ini` без касания телефона) ожидает прогона на устройстве.

@@ -323,6 +323,40 @@ class ServiceMainActivityTest {
     controller.pause().stop().destroy()
   }
 
+  @Test
+  fun onNewIntentWithBootLaunchStartsGatewayServiceAndStaysBackground() {
+    val app = RuntimeEnvironment.getApplication()
+    shadowOf(app).grantPermissions(*essentialPerms)
+    val tm = app.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+    setTestDefaultDialer(tm, "com.android.dialer")
+
+    var rootAttempts = 0
+    MainActivity.defaultDialerAutoResolver = { _, onDone ->
+      rootAttempts++
+      onDone(DefaultDialerHelper.Outcome.Failed("com.android.dialer"))
+    }
+
+    val bootIntent = Intent(app, MainActivity::class.java).apply {
+      putExtra(GatewayService.EXTRA_BOOT_LAUNCH, true)
+    }
+    val controller = Robolectric.buildActivity(MainActivity::class.java, bootIntent).create().start().resume()
+    val activity = controller.get()
+    assertNotNull(shadowOf(app).nextStartedService)
+    while (shadowOf(app).nextStartedService != null) { /* drain ACTION_STATUS from onResume */ }
+
+    controller.pause().stop()
+    controller.newIntent(bootIntent)
+
+    val restarted = shadowOf(app).nextStartedService
+    assertNotNull("onNewIntent(boot_launch=true) must ensure GatewayService is started", restarted)
+    assertEquals(GatewayService.ACTION_START, restarted!!.action)
+    assertTrue(restarted.getBooleanExtra(GatewayService.EXTRA_BOOT_LAUNCH, false))
+    assertEquals(0, rootAttempts)
+    assertNull(shadowOf(activity).nextStartedActivityForResult)
+
+    controller.destroy()
+  }
+
   private fun countViewsOfType(group: ViewGroup, target: Class<*>): Int {
     var count = 0
     for (i in 0 until group.childCount) {
