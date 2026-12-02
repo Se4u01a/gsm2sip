@@ -56,14 +56,20 @@ void testAllowedServerHandling() {
 
 void testIpNormalizationAndDynamicUpdate() {
     SipFilterPolicy policy;
-    policy.setAllowedIps({"172.16.10.113", "[2001:DB8::1]"});
-    EXPECT(policy.allowedIpCount() == 2u);
+    policy.setAllowedIps({"172.16.10.113", "[2001:DB8::1]", "fe80::1%wlan0"});
+    EXPECT(policy.allowedIpCount() == 3u);
 
     // Dual-stack IPv4-mapped IPv6 address must match IPv4 allowlist.
     EXPECT(policy.evaluateIncomingRequest("::ffff:172.16.10.113", "INVITE") == FilterAction::Allow);
     EXPECT(policy.evaluateIncomingRequest("::FFFF:172.16.10.113", "MESSAGE") == FilterAction::Respond405);
     EXPECT(policy.evaluateIncomingRequest("2001:db8::1", "INVITE") == FilterAction::Allow);
     EXPECT(policy.evaluateIncomingRequest("[2001:db8::1]", "INVITE") == FilterAction::Allow);
+
+    // IPv6 scope/zone suffixes (e.g. %wlan0 from Java Inet6Address) must match bare IPv6.
+    EXPECT(SipFilterPolicy::normalizeIp("FE80::1%wlan0") == "fe80::1");
+    EXPECT(SipFilterPolicy::normalizeIp("[FE80::1%eth0]") == "fe80::1");
+    EXPECT(policy.evaluateIncomingRequest("fe80::1", "INVITE") == FilterAction::Allow);
+    EXPECT(policy.evaluateIncomingRequest("[FE80::1%rmnet0]", "INVITE") == FilterAction::Allow);
 
     // Dynamic IP update replaces previous set cleanly.
     policy.setAllowedIps({"192.168.1.10"});

@@ -336,6 +336,59 @@ int main() {
         port8k.resetSession(2u, false);
         EXPECT(!port8k.pushUplink(tone8k.data(), tone8k.size(), 1u));
 
+        // BUG-08 stress test: concurrent atomic_load of published Queues + push/pop while
+        // generation resets and port snapshots occur across threads (no mutex on audio hot path).
+        {
+            std::shared_ptr<gsm2sip::GsmAudioPort::Queues> published8k;
+            std::shared_ptr<gsm2sip::GsmAudioPort::Queues> published16k;
+            std::atomic_store_explicit(&published8k, port8k.queues(), std::memory_order_release);
+            std::atomic_store_explicit(&published16k, port16k.queues(), std::memory_order_release);
+
+            std::atomic<bool> stopStress{false};
+            std::atomic<uint32_t> currentGen{3u};
+            port8k.resetSession(3u, true);
+            port16k.resetSession(3u, true);
+
+            std::thread producer([&]() {
+                std::vector<int16_t> buf(160, 1234);
+                while (!stopStress.load(std::memory_order_relaxed)) {
+                    auto q = std::atomic_load_explicit(&published8k, std::memory_order_acquire);
+                    if (q) {
+                        q->uplink.push(buf.data(), buf.size(), currentGen.load(std::memory_order_acquire));
+                    }
+                    std::this_thread::yield();
+                }
+            });
+            std::thread consumer([&]() {
+                std::vector<int16_t> buf(320, 0);
+                bool wasEmpty = false;
+                while (!stopStress.load(std::memory_order_relaxed)) {
+                    auto q = std::atomic_load_explicit(&published16k, std::memory_order_acquire);
+                    if (q) {
+                        q->downlink.pop(buf.data(), buf.size(), &wasEmpty);
+                    }
+                    std::this_thread::yield();
+                }
+            });
+
+            for (uint32_t g = 4u; g <= 10u; ++g) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                currentGen.store(g, std::memory_order_release);
+                port8k.resetSession(g, false);
+                port16k.resetSession(g, false);
+            }
+            // Clear published pointers while worker threads are still running (simulating destroy).
+            std::atomic_store_explicit(
+                &published8k, std::shared_ptr<gsm2sip::GsmAudioPort::Queues>{}, std::memory_order_release);
+            std::atomic_store_explicit(
+                &published16k, std::shared_ptr<gsm2sip::GsmAudioPort::Queues>{}, std::memory_order_release);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            stopStress.store(true, std::memory_order_relaxed);
+            producer.join();
+            consumer.join();
+            EXPECT(port8k.uplinkStats().framesWritten > 0u);
+        }
+
         pjsua_conf_disconnect(port8k.getPortId(), port16k.getPortId());
         port8k.destroy();
         port16k.destroy();

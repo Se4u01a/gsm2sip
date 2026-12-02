@@ -10,150 +10,180 @@ import com.callagent.gateway.RootShell
 import com.callagent.gateway.config.GatewayIniValidator
 
 /**
- * Auto-starts the gateway service on device boot.
+ * Auto-starts the gateway service on device boot or package update.
  *
- * In `pjsip` flavor (INI-driven), ensures one-time migration from SharedPreferences,
- * honours `[sip].autoconnect = false`, and otherwise launches the minimal service
+ * Uses [goAsync] so all file I/O (migration + INI parsing), bounded root permission/dialer
+ * setup, and root `am start` run off the main thread while keeping the process alive until
+ * finished, without holding a 90-second detached thread inside the receiver.
+ *
+ * Honours `[sip].autoconnect = false`, and otherwise launches the minimal service
  * `.MainActivity` via root `am start` so Android 12+/15 grants
  * `PROCESS_CAPABILITY_FOREGROUND_MICROPHONE` (even when waiting for a valid INI).
- *
- * Also pre-grants RECORD_AUDIO and self-heals the default-dialer role at the earliest
- * possible moment (on boot and on package update) so Telecom binds GsmCallService even
- * before `gateway.ini` is configured.
  */
 class BootReceiver : BroadcastReceiver() {
+
   override fun onReceive(context: Context, intent: Intent) {
-    if (intent.action == Intent.ACTION_BOOT_COMPLETED ||
-      intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
+    val action = intent.action
+    if (action != Intent.ACTION_BOOT_COMPLETED &&
+      action != Intent.ACTION_MY_PACKAGE_REPLACED
     ) {
-      GatewayLog.init(context)
-      GatewayLog.i(TAG, "Boot/update received (${intent.action}), checking config...")
+      return
+    }
 
-      // Pre-grant RECORD_AUDIO and default-dialer role at earliest boot/update moment.
-      // GatewayService.startGateway() also ensures both, but doing it here covers
-      // fresh installs/updates and cold boots even while waiting for gateway.ini.
-      earlyPermissionSetup(context)
-
-      val cfgMgr = GatewayConfigManager(context)
-      cfgMgr.ensureMigratedOnce()
-      if (cfgMgr.configFile.isFile) {
-        val parsed = runCatching {
-          GatewayIniValidator.parseAndValidate(cfgMgr.configFile.readText(Charsets.UTF_8))
-        }.getOrNull()
-        if (parsed is GatewayIniValidator.Result.Valid && !parsed.config.sip.autoconnect) {
-          GatewayLog.i(TAG, "autoconnect=false in gateway.ini, skipping boot start")
-          return
-        }
+    val appCtx = context.applicationContext ?: context
+    val pendingResult = goAsync()
+    workerLauncher {
+      try {
+        handleBootOrUpdate(appCtx, action)
+      } catch (e: Exception) {
+        Log.w(TAG, "BootReceiver background handling failed: ${e.message}")
+      } finally {
+        pendingResult?.finish()
       }
-      GatewayLog.i(TAG, "Launching headless service Activity via root for INI-managed gateway")
-      startViaActivityForIni(context)
     }
   }
 
-  private fun startViaActivityForIni(context: Context) {
-    Thread({
-      val launched = try {
-        RootShell.exec(
-          "am start -n ${context.packageName}/.MainActivity --ez ${GatewayService.EXTRA_BOOT_LAUNCH} true",
-          timeoutMs = 10_000
-        ) == 0
-      } catch (e: Exception) {
-        GatewayLog.w(TAG, "Root activity launch failed: ${e.message}")
-        false
-      }
-      if (launched) {
-        GatewayLog.i(TAG, "Service MainActivity launched via root — it will start GatewayService")
-      } else {
-        GatewayLog.w(TAG, "Could not launch service Activity; starting GatewayService directly")
-        GatewayService.startFromConfig(context, bootLaunch = true)
-      }
-    }, "boot-launch").start()
+  private fun handleBootOrUpdate(appCtx: Context, action: String) {
+    GatewayLog.init(appCtx)
+    GatewayLog.i(TAG, "Boot/update received ($action), checking config...")
+
+    val cfgMgr = GatewayConfigManager(appCtx)
+    cfgMgr.ensureMigratedOnce()
+    val autoconnectDisabled = isAutoconnectDisabled(cfgMgr)
+
+    // Quick bounded one-shot permission & default-dialer setup. GatewayService.startGateway()
+    // and magisk/service.sh also enforce both (with retries on cold boot), so keep this fast
+    // enough to stay well within BroadcastReceiver.goAsync() limits.
+    earlyPermissionSetupOnce(appCtx)
+
+    if (autoconnectDisabled) {
+      GatewayLog.i(TAG, "autoconnect=false in gateway.ini, skipping boot start")
+      return
+    }
+
+    GatewayLog.i(TAG, "Launching headless service Activity via root for INI-managed gateway")
+    startViaActivityForIni(appCtx)
   }
 
+  private fun isAutoconnectDisabled(cfgMgr: GatewayConfigManager): Boolean {
+    if (!cfgMgr.configFile.isFile) return false
+    val parsed = runCatching {
+      GatewayIniValidator.parseAndValidate(cfgMgr.configFile.readText(Charsets.UTF_8))
+    }.getOrNull()
+    return parsed is GatewayIniValidator.Result.Valid && !parsed.config.sip.autoconnect
+  }
 
-  /**
-   * Grant RECORD_AUDIO and ensure default-dialer role as early as possible on boot/update.
-   * Uses a background thread since RootShell.exec() blocks (Magisk su takes 4+ seconds on
-   * first cold-boot invocation). BroadcastReceiver.onReceive() must return quickly to avoid ANR.
-   */
-  private fun earlyPermissionSetup(context: Context) {
-    val appCtx = context.applicationContext ?: context
-    Thread({
-      try {
-        RootShell.init()
-        val pkg = appCtx.packageName
+  private fun startViaActivityForIni(context: Context) {
+    val launched = try {
+      rootExec(
+        "am start -n ${context.packageName}/.MainActivity --ez ${GatewayService.EXTRA_BOOT_LAUNCH} true",
+        LAUNCH_TIMEOUT_MS
+      ) == 0
+    } catch (e: Exception) {
+      GatewayLog.w(TAG, "Root activity launch failed: ${e.message}")
+      false
+    }
+    if (launched) {
+      GatewayLog.i(TAG, "Service MainActivity launched via root — it will start GatewayService")
+    } else {
+      GatewayLog.w(TAG, "Could not launch service Activity; starting GatewayService directly")
+      fallbackServiceStarter(context)
+    }
+  }
 
-        val maxWaitMs = 90_000L
-        val pollMs = 3_000L
-        val waitStart = System.currentTimeMillis()
-        val uidFlag = if (Build.VERSION.SDK_INT >= 29) "--uid " else ""
-        while (System.currentTimeMillis() - waitStart < maxWaitMs) {
-          val probe = RootShell.execForOutput(
-            "appops get ${uidFlag}$pkg RECORD_AUDIO 2>&1"
-          )
-          if (!probe.contains("Can't find service", ignoreCase = true)) {
-            Log.i(TAG, "appops service ready after ${System.currentTimeMillis() - waitStart}ms")
-            break
-          }
-          Log.d(TAG, "appops service not ready (${(System.currentTimeMillis() - waitStart) / 1000}s)")
-          Thread.sleep(pollMs)
-        }
-
-        val t0 = System.currentTimeMillis()
-        val autoRevoke = if (Build.VERSION.SDK_INT >= 30)
-          "appops set $pkg AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore 2>&1; " else ""
-        val result = RootShell.execForOutput(
-          "killall com.google.android.permissioncontroller 2>/dev/null; " +
-            "killall com.android.permissioncontroller 2>/dev/null; " +
-            "pm grant $pkg android.permission.RECORD_AUDIO 2>&1; " +
-            autoRevoke +
-            "appops set ${uidFlag}$pkg RECORD_AUDIO allow 2>&1; " +
-            "appops set $pkg RECORD_AUDIO allow 2>&1; " +
-            "killall com.google.android.permissioncontroller 2>/dev/null; " +
-            "killall com.android.permissioncontroller 2>/dev/null; " +
-            "appops get ${uidFlag}$pkg RECORD_AUDIO 2>&1"
-        )
-        val elapsed = System.currentTimeMillis() - t0
-        val allowed = result.contains("allow", ignoreCase = true)
-        Log.i(TAG, "Early RECORD_AUDIO: [$result] ok=$allowed (${elapsed}ms)")
-
-        if (!allowed) {
-          val fb = RootShell.execForOutput(
-            "cmd appops set ${uidFlag}$pkg RECORD_AUDIO allow 2>&1; " +
-              "cmd appops set $pkg RECORD_AUDIO allow 2>&1; " +
-              "cmd appops get ${uidFlag}$pkg RECORD_AUDIO 2>&1"
-          )
-          Log.w(TAG, "Early RECORD_AUDIO fallback: [$fb]")
-        } else {
-          Log.d(TAG, "Early RECORD_AUDIO verified: allow")
-        }
-
-        val tm = appCtx.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
-        if (tm != null) {
-          when (val outcome = DefaultDialerHelper.ensureDefaultDialer(
-            packageName = pkg,
-            sdkInt = Build.VERSION.SDK_INT,
-            currentHolder = { tm.defaultDialerPackage },
-            execRoot = { cmd -> RootShell.execForOutput(cmd, 15_000L) },
-            log = { msg -> GatewayLog.i(TAG, msg) }
-          )) {
-            is DefaultDialerHelper.Outcome.AlreadyHeld ->
-              GatewayLog.d(TAG, "Early default dialer: already held")
-
-            is DefaultDialerHelper.Outcome.SelfHealed ->
-              GatewayLog.i(TAG, "Early default dialer: self-healed via root")
-
-            is DefaultDialerHelper.Outcome.Failed ->
-              GatewayLog.w(TAG, "Early default dialer: still ${outcome.currentHolder ?: "none"}")
-          }
-        }
-      } catch (e: Exception) {
-        Log.w(TAG, "Early permission setup failed: ${e.message}")
+  private fun earlyPermissionSetupOnce(appCtx: Context) {
+    try {
+      val pkg = appCtx.packageName
+      val uidFlag = if (Build.VERSION.SDK_INT >= 29) "--uid " else ""
+      val autoRevoke = if (Build.VERSION.SDK_INT >= 30) {
+        "appops set $pkg AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore 2>&1; "
+      } else {
+        ""
       }
-    }, "boot-perms").start()
+      val t0 = System.currentTimeMillis()
+      val result = rootExecForOutput(
+        "killall com.google.android.permissioncontroller 2>/dev/null; " +
+          "killall com.android.permissioncontroller 2>/dev/null; " +
+          "pm grant $pkg android.permission.RECORD_AUDIO 2>&1; " +
+          autoRevoke +
+          "appops set ${uidFlag}$pkg RECORD_AUDIO allow 2>&1; " +
+          "appops set $pkg RECORD_AUDIO allow 2>&1; " +
+          "appops get ${uidFlag}$pkg RECORD_AUDIO 2>&1",
+        PERM_SETUP_TIMEOUT_MS
+      )
+      val elapsed = System.currentTimeMillis() - t0
+      val allowed = result.contains("allow", ignoreCase = true)
+      Log.i(TAG, "Early RECORD_AUDIO: [$result] ok=$allowed (${elapsed}ms)")
+
+      if (!allowed && result.isNotBlank() && !result.contains("Can't find service", ignoreCase = true)) {
+        val fb = rootExecForOutput(
+          "cmd appops set ${uidFlag}$pkg RECORD_AUDIO allow 2>&1; " +
+            "cmd appops set $pkg RECORD_AUDIO allow 2>&1; " +
+            "cmd appops get ${uidFlag}$pkg RECORD_AUDIO 2>&1",
+          PERM_SETUP_TIMEOUT_MS
+        )
+        Log.w(TAG, "Early RECORD_AUDIO fallback: [$fb]")
+      }
+
+      val tm = appCtx.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+      if (tm != null) {
+        when (val outcome = DefaultDialerHelper.ensureDefaultDialer(
+          packageName = pkg,
+          sdkInt = Build.VERSION.SDK_INT,
+          currentHolder = { tm.defaultDialerPackage },
+          execRoot = { cmd -> rootExecForOutput(cmd, DIALER_SETUP_TIMEOUT_MS) },
+          log = { msg -> GatewayLog.i(TAG, msg) }
+        )) {
+          is DefaultDialerHelper.Outcome.AlreadyHeld ->
+            GatewayLog.d(TAG, "Early default dialer: already held")
+
+          is DefaultDialerHelper.Outcome.SelfHealed ->
+            GatewayLog.i(TAG, "Early default dialer: self-healed via root")
+
+          is DefaultDialerHelper.Outcome.Failed ->
+            GatewayLog.w(TAG, "Early default dialer: still ${outcome.currentHolder ?: "none"}")
+        }
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "Early permission setup failed: ${e.message}")
+    }
   }
 
   companion object {
     private const val TAG = "BootReceiver"
+    private const val PERM_SETUP_TIMEOUT_MS = 3_000L
+    private const val DIALER_SETUP_TIMEOUT_MS = 4_000L
+    private const val LAUNCH_TIMEOUT_MS = 5_000L
+
+    @Volatile
+    internal var rootExec: (cmd: String, timeoutMs: Long) -> Int = { cmd, timeoutMs ->
+      RootShell.exec(cmd, timeoutMs)
+    }
+
+    @Volatile
+    internal var rootExecForOutput: (cmd: String, timeoutMs: Long) -> String = { cmd, timeoutMs ->
+      RootShell.init()
+      RootShell.execForOutput(cmd, timeoutMs)
+    }
+
+    @Volatile
+    internal var fallbackServiceStarter: (Context) -> Unit = { ctx ->
+      GatewayService.startFromConfig(ctx, bootLaunch = true)
+    }
+
+    @Volatile
+    internal var workerLauncher: (Runnable) -> Unit = { task ->
+      Thread(task, "boot-receiver").start()
+    }
+
+    internal fun resetForTesting() {
+      rootExec = { cmd, timeoutMs -> RootShell.exec(cmd, timeoutMs) }
+      rootExecForOutput = { cmd, timeoutMs ->
+        RootShell.init()
+        RootShell.execForOutput(cmd, timeoutMs)
+      }
+      fallbackServiceStarter = { ctx -> GatewayService.startFromConfig(ctx, bootLaunch = true) }
+      workerLauncher = { task -> Thread(task, "boot-receiver").start() }
+    }
   }
 }

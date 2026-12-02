@@ -349,6 +349,8 @@ class PjCallOrchestrator(
       return@dispatch
     }
 
+    cancelPendingDiallerForIncoming("incoming SIP call")
+
     val gen = callGeneration.incrementAndGet()
     GatewayLog.currentCallId = "sip-${invite.handle.callId}-g$gen"
     activeSipCall = invite.handle
@@ -543,6 +545,7 @@ class PjCallOrchestrator(
       gsmRejecter(call)
       return@dispatch
     }
+    cancelPendingDiallerForIncoming("incoming GSM call")
     if (!audioReady) {
       pendingIncomingGsm = call to number
       emitLog("Delaying incoming GSM call from $number until audio HAL drains")
@@ -1162,6 +1165,13 @@ class PjCallOrchestrator(
         tearDown("GSM dial timeout")
       }
     }
+  }
+
+  private fun cancelPendingDiallerForIncoming(incomingKind: String) {
+    val cancelled = pendingDialNumber ?: return
+    pendingDialNumber = null
+    emitLog("Pending dialler call to $cancelled cancelled due to $incomingKind")
+    listener?.onStateChanged(bridgeState, "Dialler call cancelled: incoming call")
   }
 
   private fun startDiallerCall(number: String) {

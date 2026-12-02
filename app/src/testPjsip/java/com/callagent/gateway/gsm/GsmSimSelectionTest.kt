@@ -21,9 +21,10 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowSubscriptionManager
 
 /**
- * Regression tests for R3-02: dual-SIM outbound selection must use active INI
- * SIM numbers rather than legacy SharedPreferences, while preserving legacy fallback
- * when no INI lookup is supplied.
+ * Regression tests for R3-02 & BUG-03:
+ * - Dual-SIM outbound selection uses active INI SIM numbers rather than legacy SharedPreferences.
+ * - Country-aware matching handles national formats (RU `8...` <-> `+7...`, US 10d <-> `+1...`)
+ *   and short/extension CIDs (e.g. `1001`) without matching cross-country last-10 collisions.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [Build.VERSION_CODES.P])
@@ -45,11 +46,13 @@ class GsmSimSelectionTest {
       .setId(101)
       .setSimSlotIndex(0)
       .setIccId("8901000000000001")
+      .setCountryIso("ru")
       .buildSubscriptionInfo()
     val sub1 = ShadowSubscriptionManager.SubscriptionInfoBuilder.newBuilder()
       .setId(102)
       .setSimSlotIndex(1)
       .setIccId("8901000000000002")
+      .setCountryIso("ru")
       .buildSubscriptionInfo()
     Shadows.shadowOf(sm).setActiveSubscriptionInfos(sub0, sub1)
 
@@ -195,5 +198,76 @@ class GsmSimSelectionTest {
       TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE
     )
     assertEquals(handleSlot0, selected)
+  }
+
+  @Test
+  fun russianNationalCidMatchesInternationalConfiguredSimNumber() {
+    val iniLookup = GsmCallManager.SimNumberLookup(
+      slotNumbers = mapOf(
+        0 to "+79001112233",
+        1 to "+79004445566"
+      )
+    )
+
+    val ok = GsmCallManager.makeCall(
+      context = context,
+      destination = "+79161234567",
+      outboundCid = "89004445566",
+      headless = true,
+      simNumberLookup = iniLookup
+    )
+
+    assertTrue("RU national CID 8900... must match +7900... on RU SIM", ok)
+    val calls = Shadows.shadowOf(telecom).allOutgoingCalls
+    assertEquals(1, calls.size)
+    @Suppress("DEPRECATION")
+    val selected = calls.single().extras.getParcelable<PhoneAccountHandle>(
+      TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE
+    )
+    assertEquals(handleSlot1, selected)
+  }
+
+  @Test
+  fun usNationalCidMatchesPlusOneConfiguredNumber() {
+    assertTrue(GsmCallManager.samePhoneNumber("4155550100", "+14155550100", "US"))
+    assertTrue(GsmCallManager.samePhoneNumber("+1 (415) 555-0100", "415-555-0100", "US"))
+    assertTrue(GsmCallManager.samePhoneNumber("4155550100", "+14155550100", null))
+  }
+
+  @Test
+  fun shortExtensionCidMatchesExactDigitsOnDualSim() {
+    val iniLookup = GsmCallManager.SimNumberLookup(
+      slotNumbers = mapOf(
+        0 to "1001",
+        1 to "1002"
+      )
+    )
+
+    val ok = GsmCallManager.makeCall(
+      context = context,
+      destination = "+79161234567",
+      outboundCid = "1002",
+      headless = true,
+      simNumberLookup = iniLookup
+    )
+
+    assertTrue("Short extension CID 1002 must select matching SIM slot", ok)
+    val calls = Shadows.shadowOf(telecom).allOutgoingCalls
+    assertEquals(1, calls.size)
+    @Suppress("DEPRECATION")
+    val selected = calls.single().extras.getParcelable<PhoneAccountHandle>(
+      TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE
+    )
+    assertEquals(handleSlot1, selected)
+    assertFalse(GsmCallManager.samePhoneNumber("1001", "+79001231001", "RU"))
+  }
+
+  @Test
+  fun crossCountryLastTenDigitsNeverMatch() {
+    assertFalse(GsmCallManager.samePhoneNumber("+79001234567", "+19001234567", "RU"))
+    assertFalse(GsmCallManager.samePhoneNumber("+79001234567", "+19001234567", "US"))
+    assertFalse(GsmCallManager.samePhoneNumber("+79001234567", "+19001234567", null))
+    assertFalse(GsmCallManager.samePhoneNumber("89001234567", "+79001234567", "US"))
+    assertTrue(GsmCallManager.samePhoneNumber("0079001234567", "+79001234567", null))
   }
 }

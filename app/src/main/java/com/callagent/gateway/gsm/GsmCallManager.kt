@@ -14,6 +14,7 @@ import android.telecom.CallAudioState
 import android.telecom.InCallService
 import android.telecom.PhoneAccountHandle
 import android.telecom.TelecomManager
+import android.telephony.PhoneNumberUtils
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import android.util.Log
@@ -471,12 +472,6 @@ object GsmCallManager {
         }
     }
 
-    @SuppressLint("MissingPermission")
-    /**
-     * [headless]: the call comes from SIP, with nobody at the screen to answer
-     * Telecom's "which SIM?" — so it must name its SIM or be refused.  The
-     * in-app dialler passes false and lets a dual-SIM phone ask.
-     */
     /**
      * Explicit configured SIM phone numbers (used by INI-driven pjsip flavor so
      * outbound SIM selection never falls back to legacy SharedPreferences).
@@ -492,6 +487,12 @@ object GsmCallManager {
     /** Active INI SIM numbers when running in INI mode; null uses legacy SharedPreferences. */
     @Volatile var configuredSimNumbers: SimNumberLookup? = null
 
+    /**
+     * [headless]: the call comes from SIP, with nobody at the screen to answer
+     * Telecom's "which SIM?" — so it must name its SIM or be refused.  The
+     * in-app dialler passes false and lets a dual-SIM phone ask.
+     */
+    @SuppressLint("MissingPermission")
     fun makeCall(
         context: Context,
         destination: String,
@@ -634,6 +635,13 @@ object GsmCallManager {
         }
 
         val sm = context.getSystemService(SubscriptionManager::class.java)
+        val tm = context.getSystemService(TelephonyManager::class.java)
+        val fallbackCountryIso = try {
+            tm?.simCountryIso?.trim()?.uppercase()?.ifEmpty { null }
+                ?: tm?.networkCountryIso?.trim()?.uppercase()?.ifEmpty { null }
+        } catch (_: Exception) {
+            null
+        }
         // The legacy own_number value was assigned to the lowest active slot
         // when the per-SIM fields were introduced.  Do not apply it to every
         // account on a dual-SIM phone, or an unset slot could steal the match.
@@ -650,13 +658,17 @@ object GsmCallManager {
             val subId = subscriptionIdOf(context, account)
             if (subId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) continue
 
-            val slot = try {
-                sm.getActiveSubscriptionInfo(subId)?.simSlotIndex ?: -1
+            val subInfo = try {
+                sm.getActiveSubscriptionInfo(subId)
             } catch (e: Exception) {
                 Log.w(TAG, "Could not resolve SIM slot for subscription $subId: ${e.message}")
-                -1
+                null
             }
+            val slot = subInfo?.simSlotIndex ?: -1
             if (slot < 0) continue
+
+            val simCountryIso = subInfo?.countryIso?.trim()?.uppercase()?.ifEmpty { null }
+                ?: fallbackCountryIso
 
             val slotNumber = if (lookup != null) {
                 lookup.numberForSlot(slot)
@@ -670,7 +682,7 @@ object GsmCallManager {
             } else {
                 ""
             }
-            if (configured.isNotEmpty() && samePhoneNumber(outboundCid, configured)) {
+            if (configured.isNotEmpty() && samePhoneNumber(outboundCid, configured, simCountryIso)) {
                 Log.i(TAG, "Outbound CID $outboundCid matched SIM slot $slot (subscription $subId)")
                 matches += account
             } else {
@@ -684,15 +696,72 @@ object GsmCallManager {
         return matches.single()
     }
 
-    private fun samePhoneNumber(first: String, second: String): Boolean {
-        val a = first.filter(Char::isDigit)
-        val b = second.filter(Char::isDigit)
-        if (a.length < 10 || b.length < 10) return false
-        if (a == b) return true
-        // US national numbers may be configured with or without +1.  Do not
-        // match arbitrary last-seven/last-ten digits across other countries.
-        return (a.length == 11 && a.startsWith('1') && a.drop(1) == b) ||
-            (b.length == 11 && b.startsWith('1') && b.drop(1) == a)
+    /**
+     * Compares an outbound SIP Caller ID with a SIM's configured number.
+     *
+     * Supports:
+     *  - Exact digit match for both full numbers and short/extension CIDs (e.g. `1001`, `7378`).
+     *  - Country-aware E.164 normalization via [PhoneNumberUtils.formatNumberToE164] plus
+     *    deterministic national-prefix rules (RU/KZ `8XXXXXXXXXX` <-> `+7...`, US/CA `10d` <-> `+1...`)
+     *    and international `00` prefix (`007...` <-> `+7...`).
+     *  - Strictly rejects cross-country last-10 collisions (e.g. `+79001234567` vs `+19001234567`).
+     */
+    internal fun samePhoneNumber(first: String, second: String, countryIso: String? = null): Boolean {
+        val aDigits = first.filter(Char::isDigit)
+        val bDigits = second.filter(Char::isDigit)
+        if (aDigits.isEmpty() || bDigits.isEmpty()) return false
+        if (aDigits == bDigits) return true
+
+        val iso = countryIso?.trim()?.uppercase()?.ifEmpty { null }
+        val e164A = normalizeToE164(first, iso)
+        val e164B = normalizeToE164(second, iso)
+        if (e164A != null && e164B != null) {
+            return e164A == e164B
+        }
+
+        // Legacy fallback when SIM country ISO is unavailable: allow US 10-digit <-> 11-digit `1`
+        // only when the 10-digit side does not carry an explicit '+' country prefix.
+        if (iso == null) {
+            val aHasPlus = first.trim().startsWith('+')
+            val bHasPlus = second.trim().startsWith('+')
+            return (!bHasPlus && aDigits.length == 11 && aDigits.startsWith('1') && aDigits.drop(1) == bDigits) ||
+                (!aHasPlus && bDigits.length == 11 && bDigits.startsWith('1') && bDigits.drop(1) == aDigits)
+        }
+        return false
+    }
+
+    private fun normalizeToE164(raw: String, countryIso: String?): String? {
+        val trimmed = raw.trim()
+        val digits = trimmed.filter(Char::isDigit)
+        if (digits.isEmpty()) return null
+        if (trimmed.startsWith('+')) {
+            return "+$digits"
+        }
+        if (trimmed.startsWith("00") && digits.length >= 9) {
+            return "+${digits.drop(2)}"
+        }
+        if (countryIso != null) {
+            val formatted = try {
+                PhoneNumberUtils.formatNumberToE164(trimmed, countryIso)
+            } catch (_: Throwable) {
+                null
+            }
+            if (!formatted.isNullOrBlank() && formatted.startsWith('+')) {
+                return formatted
+            }
+            when (countryIso) {
+                "RU", "KZ" -> {
+                    if (digits.length == 11 && digits.startsWith('8')) return "+7${digits.drop(1)}"
+                    if (digits.length == 11 && digits.startsWith('7')) return "+$digits"
+                    if (digits.length == 10) return "+7$digits"
+                }
+                "US", "CA" -> {
+                    if (digits.length == 10) return "+1$digits"
+                    if (digits.length == 11 && digits.startsWith('1')) return "+$digits"
+                }
+            }
+        }
+        return null
     }
 
     /** Music volume percent — from device profile. */

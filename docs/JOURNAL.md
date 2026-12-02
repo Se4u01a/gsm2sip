@@ -562,3 +562,42 @@
   - `gateway.apk` (`12 075 514` байт): SHA-256 `63b1f9ffe4d3f1cc74fc2efe567b650c0ed66c6edb5239992b29b555dfe12a13`
   - `gateway-magisk.zip` (`9 255 298` байт): SHA-256 `9199eb858d069e8075f1f48a9c7bce1827cdd3e1488c23172b59791f9a6af41f`
 - Полевая проверка отсутствия респавнов `RootShell` и быстрого `Audio HAL TELEPHONY_TX ready` на Poco X3 NFC ожидает установки обновлённого `gateway-magisk.zip`.
+## 2026-12-02 — `R5`: Устранение 10 замечаний внешнего ревью (`BUG-01`..`BUG-08`, `BUG-10`, `BUG-11`)
+
+### Объём и архитектурное решение по `BUG-09`
+По результатам внешнего ревью кода (`gsm2sip-bug-fix-plan.md`, 11 замечаний: 3 × P2, 8 × P3) приняты и исправлены 10 замечаний (`BUG-01`..`BUG-08`, `BUG-10`, `BUG-11`).
+Замечание **`BUG-09`** (отключение SMS-уведомлений в `magisk/service.sh` и присутствие `SmsReceiver`/`SmsSender`/`SmsOutbox`) **осознанно не применялось**:
+1. Тишина системных SMS-уведомлений является частью требования полной акустической тишины шлюза (`F2`).
+2. Сохранение SMS-классов необходимо для чистого переноса двух локальных SQLite SMS-коммитов заказчика (см. `docs/STATUS.md`).
+
+### Исправления
+1. **`RootShell.kt` (`BUG-01`, `BUG-11`):**
+   - `awaitCommand()` разделён на ожидание старта команды в очереди (`queueWaitTimeoutMs = 60_000L`) и ожидание выполнения от `command.startedAtNs` (`timeoutMs`); при таймауте очереди команда удаляется без сброса исправного `su`; `drainPendingCommands()` корректно завершает оба `startedLatch` и `latch`.
+   - Введены пер-процессные `intentionallyClosed` и `procRefusal`: `RootShell-Err` вызывает `reportDenied()` только после EOF stderr и реального завершения процесса `!proc.isAlive` при `!intentionallyClosed.get()`, а вывод дочерних команд (`Operation not allowed` / `Permission denied`) на живом `su` сбрасывается при успехе и не помечает root как отказавший.
+2. **`PjSipEngine.kt` + `native/src/sip_filter_policy.hpp` (`BUG-02`, `BUG-05`):**
+   - Добавлен выделенный демон-executor `sip-dns` (закрывается в `stop()`) и test seams (`dnsResolver`, `allowedIpsSink`, `dnsResolveTimeoutMs`, `dnsRetryDelayMs`); IPv4/IPv6-литералы обходят DNS, при сбое DNS raw hostname не попадает в `SipFilterPolicy` и планируется повторный резолв через `15s`.
+   - `refreshAllowedServerIpsAsync()` вызывается вне потока `sip-control` из `retryRegistrationNow()`, `handleIpChange()`, `scheduleRegistrationRetryLocked()` и каждой успешной `GatewayAccount.onRegState(ok)` (устраняет устаревание списка IP при DNS failover / round-robin).
+   - `SipFilterPolicy::normalizeIp()` обрезает IPv6 `%scope` (`fe80::1%wlan0` / `[FE80::1%eth0]` → `fe80::1`).
+3. **`GsmCallManager.kt` (`BUG-03`, `BUG-10`):**
+   - Реализован country-aware `samePhoneNumber(first, second, countryIso)` с учётом `subInfo?.countryIso` / `TelephonyManager.simCountryIso` / `networkCountryIso`, `PhoneNumberUtils.formatNumberToE164`, детерминированной нормализацией RU/KZ `8XXXXXXXXXX` ↔ `+7...`, US/CA 10-digit ↔ `+1...`, международного префикса `00`, точным сравнением коротких номеров (`1001`) и строгим запретом межстрановых совпадений (`+79001234567` vs `+19001234567`).
+   - Аннотация `@SuppressLint("MissingPermission")` и `[headless]` KDoc перенесены с `SimNumberLookup` на `fun makeCall(...)`.
+4. **`PjCallOrchestrator.kt` (`BUG-04`):**
+   - Добавлен `cancelPendingDiallerForIncoming()` в `onIncomingCall()` (после валидации номера/MMI) и `onIncomingGsmCall()` (после busy-check), очищающий `pendingDialNumber` с логированием и уведомлением слушателя.
+5. **`native/src/gsm2sip_jni.cpp` (`BUG-08`):**
+   - Очереди `g_queues8k`/`g_queues16k` публикуются через `std::atomic_store_explicit`/`std::atomic_load_explicit`, убрав `g_portsMutex` с горячего пути `nativePushUplinkFrame`/`nativePopDownlinkFrame`/`nativeGetQueueStats`; добавлена проверка чётного `byteCount` и alignment-safe `std::memcpy` при невыровненном `DirectByteBuffer`. Пересобран `app/src/pjsip/jniLibs/arm64-v8a/libpjsua2.so` (`7.1M`, 0 предупреждений).
+6. **`BootReceiver.kt` (`BUG-07`):**
+   - Внедрён `goAsync()` с гарантированным `pendingResult?.finish()` в `finally`; инициализация логов, миграция, чтение/валидация INI, однократная выдача разрешений/Default Dialer (без 90 с цикла внутри ресивера) и root `am start` / fallback `GatewayService.startFromConfig` вынесены на поток `boot-receiver`.
+7. **`magisk/service.sh` (`BUG-06`):**
+   - Блок проверки/отключения `PermissionController` + `appops set RECORD_AUDIO allow` + 5 с верификация перенесены внутрь `( wait_for_pm ... ) &` сразу после `set_default_dialer` и до `autostart_gateway` (порядок строк `48 < 179 < 213 < 339`).
+   - В POSIX INI-парсере `autostart_gateway()` добавлено отсечение хвостовых inline-комментариев `#`/`;` в строках `[section]` и `autoconnect = ...`.
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`107` управляемых файлов, `5/5` Python-тестов, `2/2` Windows host CTest: `frame_queue`, `sip_filter_policy`).
+- Docker `magisk/service.sh`: `sh -n magisk/service.sh`, проверка порядка секций (`48 < 179 < 213 < 339`) и `SERVICE_SH_INI_TESTS_OK` (`false` / `true` / empty) — PASS.
+- Docker Linux PJSIP 2.18 `ctest --test-dir native/build-linux --output-on-failure` — PASS (`3/3` за `1.76 s`: `frame_queue` `0.02s`, `sip_filter_policy` `0.00s`, `pjsip_integration` `1.68s`, сборка с `-Wall -Wextra -Werror`).
+- Docker `./native/build-pjsip.sh --target=android` — PASS (`libpjsua2.so` `7.1M`, `libc++_shared.so` `1.8M`, `nm -D` экспорты OK, `-Wall -Wextra -Werror` 0 предупреждений).
+- Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL`, **206/206** в 29 классах, `+15` тестов, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 новых предупреждений).
+- Docker `SKIP_INSTALL=1 ./build.sh release` — PASS (`BUILD SUCCESSFUL` за `50s`), пересобраны и верифицированы локальные артефакты (`zip testzip=None`, встроенный `Gateway.apk` побитно совпадает с `gateway.apk`, `service.sh` в LF с исправлениями `BUG-06`):
+  - `gateway.apk` (`12 085 586` байт): SHA-256 `65b1cdb904745df24fb79c51b0bdc2c60cc4ef365ab45c889a61b53bd4812a34`
+  - `gateway-magisk.zip` (`9 265 873` байт): SHA-256 `86bab72a372f00e43d95c2e06b2f317922a8545d1694ce611e672f913c16eb35`
+- Полевая проверка исправлений `F5` и `R5` на Poco X3 NFC + FreeSWITCH 1.10.12 ожидает установки обновлённого `gateway-magisk.zip`.

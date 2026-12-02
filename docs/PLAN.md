@@ -419,7 +419,31 @@
   - Регрессионные автотесты (+3 Kotlin/Robolectric): `AudioHalDrainParserTest` (+2: `11/11`), `PjCallOrchestratorTest` (+1: `32/32`).
 - **Критерии приёмки (выполнено):**
   - `.\tools\Dev.ps1 check` — PASS (`106` управляемых файлов, `5/5` Python-тестов, `2/2` Windows host CTest);
-  - Docker `/bin/sh` функциональный тест `AUDIO_FLINGER_DUMP_CMD` (основная ветка `timeout -s KILL 2` и fallback `kill -9` на заглушке `dumpsys`, игнорирующей `SIGTERM` и обрывающий вывод без `
-`) — PASS (`PRIMARY_ELAPSED=2s`, `FALLBACK_HANG_ELAPSED=2s`, `FALLBACK_FAST_ELAPSED=0s`, сохранены `AUDIO_DEVICE_OUT_TELEPHONY_TX`/`Standby: yes` и `^___ROOT_SHELL_DONE___`);
+  - Docker `/bin/sh` функциональный тест `AUDIO_FLINGER_DUMP_CMD` (основная ветка `timeout -s KILL 2` и fallback `kill -9` на заглушке `dumpsys`, игнорирующей `SIGTERM` и обрывающий вывод без `\n`) — PASS (`PRIMARY_ELAPSED=2s`, `FALLBACK_HANG_ELAPSED=2s`, `FALLBACK_FAST_ELAPSED=0s`, сохранены `AUDIO_DEVICE_OUT_TELEPHONY_TX`/`Standby: yes` и `^___ROOT_SHELL_DONE___`);
   - Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `2m 3s`, **191/191** в 28 классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 предупреждений компилятора);
   - Docker `SKIP_INSTALL=1 ./build.sh release` — PASS (`43s`), пересобраны и верифицированы локальные `gateway.apk` и `gateway-magisk.zip`.
+### R5. Устранение 10 замечаний внешнего ревью кода (`BUG-01`..`BUG-08`, `BUG-10`, `BUG-11`)
+- **Статус:** `DONE`
+- **Зависимости:** `F5`
+- **Цель:** закрыть подтверждённые замечания внешнего ревью (`gsm2sip-bug-fix-plan.md`: 3 × P2, 7 × P3) в `RootShell`, DNS/фильтре `PjSipEngine`, сопоставлении Caller ID со SIM, оркестрации входящих/ожидающих звонков, lock-free горячем пути аудио в JNI, `BootReceiver` и `magisk/service.sh`, сохранив политику тишины SMS (`F2`) и совместимость с локальными SMS-коммитами заказчика (`BUG-09` осознанно пропущен).
+- **Изменения:**
+  - **`R5-A` (`BUG-01`, `BUG-11`, `BUG-02`, `BUG-05`):**
+    - `RootShell.kt`: двухфазный `awaitCommand()` с раздельным ожиданием в очереди (`queueWaitTimeoutMs = 60_000L`) и таймаутом выполнения от `command.startedAtNs` (таймаут очереди снимает команду без сброса живого `su`); пер-процессные `intentionallyClosed` и `procRefusal` — `RootShell-Err` выставляет `denied = true` только при реальном выходе `su` с отказом, а вывод команд на живом `su` (`Operation not allowed` / `Permission denied`) больше не «отключает» root-оболочку.
+    - `PjSipEngine.kt` + `native/src/sip_filter_policy.hpp`: выделенный демон-поток `sip-dns` для резолва SIP-сервера без блокировки `sip-control`, пропуск DNS для IPv4/IPv6-литералов, запрет вставки raw hostname в `SipFilterPolicy` с отложенным ретраем (`15s`), обновление разрешённых IP при `retryRegistrationNow()`, `handleIpChange()`, `scheduleRegistrationRetryLocked()` и каждой успешной `GatewayAccount.onRegState(ok)`, а также очистка IPv6 `%scope` в `SipFilterPolicy::normalizeIp()`.
+  - **`R5-B` (`BUG-03`, `BUG-10`, `BUG-04`):**
+    - `GsmCallManager.kt`: country-aware `samePhoneNumber(first, second, countryIso)` (поддержка RU/KZ `8XXXXXXXXXX` ↔ `+7...`, US/CA 10-digit ↔ `+1...`, `00`-префикса, `PhoneNumberUtils.formatNumberToE164`, точного совпадения коротких номеров и строгого запрета межстрановых коллизий по последним 10 цифрам); перенос `@SuppressLint("MissingPermission")` и `[headless]` KDoc с `SimNumberLookup` на `makeCall()`.
+    - `PjCallOrchestrator.kt`: метод `cancelPendingDiallerForIncoming()` отменяет отложенный `pendingDialNumber` при входящем SIP (`onIncomingCall()`) и GSM (`onIncomingGsmCall()`) вызове.
+  - **`R5-C` (`BUG-08`):**
+    - `native/src/gsm2sip_jni.cpp` + `native/tests/test_pjsip_integration.cpp`: lock-free публикация указателей очередей (`g_queues8k`/`g_queues16k` через `std::atomic_load_explicit`/`std::atomic_store_explicit`), снятие `g_portsMutex` с `nativePushUplinkFrame`/`nativePopDownlinkFrame`/`nativeGetQueueStats`, проверка чётного `byteCount` и alignment-safe стек-буфер при невыровненном `DirectByteBuffer`; пересобран `app/src/pjsip/jniLibs/arm64-v8a/libpjsua2.so` (`7.1M`, `-Wall -Wextra -Werror`, 0 предупреждений).
+  - **`R5-D` (`BUG-07`, `BUG-06`):**
+    - `BootReceiver.kt`: `goAsync()` с `pendingResult?.finish()` в `finally`, перенос `GatewayLog.init`, `ensureMigratedOnce()`, чтения/валидации INI, однократной выдачи разрешений/Default Dialer (без 90 с цикла в ресивере) и root `am start` / fallback `GatewayService.startFromConfig` на фоновый поток `boot-receiver`.
+    - `magisk/service.sh`: блок `PermissionController` + `appops set RECORD_AUDIO allow` перенесён внутрь `( wait_for_pm ... ) &` сразу после `set_default_dialer` и до `autostart_gateway`; POSIX INI-парсер `autostart_gateway()` очищает хвостовые inline-комментарии `#`/`;` в заголовках `[section]` и значениях `autoconnect`.
+  - **Осознанный пропуск `BUG-09`:** сохранено отключение системных SMS-уведомлений в `magisk/service.sh` (требование полной тишины шлюза `F2`) и не тронуты `SmsReceiver`/`SmsSender`/`SmsOutbox` ради чистого слияния локальных SQLite SMS-коммитов заказчика.
+  - **Регрессионные автотесты (+15 Kotlin/Robolectric, расширены C++ host/integration):** `RootShellTest` (`2 -> 6`), `PjSipEngineSupportTest` (`7 -> 9`), `GsmSimSelectionTest` (`3 -> 7`), `PjCallOrchestratorTest` (`32 -> 33`), новый `BootReceiverTest` (`4`), `test_sip_filter_policy.cpp` (IPv6 `%scope`), `test_pjsip_integration.cpp` (lock-free concurrent push/pop + `resetSession`).
+- **Критерии приёмки (выполнено):**
+  - `.\tools\Dev.ps1 check` — PASS (`107` управляемых файлов, `5/5` Python-тестов, `2/2` Windows host CTest);
+  - Docker `sh -n magisk/service.sh` + проверка порядка секций (`48 < 179 < 213 < 339`) + `SERVICE_SH_INI_TESTS_OK` — PASS;
+  - Docker Linux PJSIP 2.18 `ctest` — PASS (`3/3` за `1.76 s`, `-Wall -Wextra -Werror`);
+  - Docker `./native/build-pjsip.sh --target=android` — PASS (`libpjsua2.so` `7.1M`, `libc++_shared.so` `1.8M`, 0 предупреждений, `nm -D` OK);
+  - Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL`, **206/206** в 29 классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 новых предупреждений);
+  - Docker `SKIP_INSTALL=1 ./build.sh release` — PASS (`50s`), пересобраны и верифицированы локальные `gateway.apk` и `gateway-magisk.zip`.

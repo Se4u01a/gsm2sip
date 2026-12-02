@@ -8,6 +8,8 @@ import java.io.OutputStreamWriter
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Persistent root shell — opens `su` once and reuses it for all commands.
@@ -20,26 +22,42 @@ import java.util.concurrent.TimeUnit
 object RootShell {
   private const val TAG = "RootShell"
   private const val MARKER = "___ROOT_SHELL_DONE___"
+  private const val DEFAULT_QUEUE_WAIT_TIMEOUT_MS = 60_000L
 
   private var process: Process? = null
   private var writer: OutputStreamWriter? = null
   private var reader: BufferedReader? = null
+  private var currentIntentionallyClosed: AtomicBoolean? = null
+  private var currentProcRefusal: AtomicReference<String?>? = null
 
   /** Test seam for injecting a mock/stub Process in JVM/Robolectric tests. */
   @Volatile
   internal var processFactory: () -> Process = { Runtime.getRuntime().exec("su") }
 
+  /**
+   * Maximum time a command may wait in [commandQueue] before execution starts.
+   * Separated from per-command execution timeout so a slow earlier command cannot
+   * falsely time out a queued command and kill a healthy `su` mid-operation.
+   */
+  @Volatile
+  internal var queueWaitTimeoutMs: Long = DEFAULT_QUEUE_WAIT_TIMEOUT_MS
+
   // Serialize all commands through one thread to avoid interleaving
   private data class Command(
     val cmd: String,
-    val latch: CountDownLatch,
-    var output: String = "",
-    var exitCode: Int = -1
+    val startedLatch: CountDownLatch = CountDownLatch(1),
+    val latch: CountDownLatch = CountDownLatch(1),
+    @Volatile var started: Boolean = false,
+    @Volatile var startedAtNs: Long = 0L,
+    @Volatile var output: String = "",
+    @Volatile var exitCode: Int = -1
   )
 
   private val commandQueue = LinkedBlockingQueue<Command>()
+
   @Volatile
   private var workerThread: Thread? = null
+
   @Volatile
   private var alive = false
 
@@ -58,6 +76,7 @@ object RootShell {
    *  so this is a current state, not a verdict. */
   @Volatile
   private var denied = false
+
   @Volatile
   private var lastInitAttemptMs = 0L
 
@@ -81,6 +100,14 @@ object RootShell {
     else -> "unavailable"
   }
 
+  private fun isRefusalStderr(line: String): Boolean {
+    val l = line.lowercase()
+    return l.contains("permission denied") ||
+      l.contains("access denied") ||
+      l.contains("not allowed")
+  }
+
+  @Synchronized
   private fun reportDenied(detail: String) {
     if (denied) return
     denied = true
@@ -92,7 +119,9 @@ object RootShell {
     statusCallback?.invoke(msg)
   }
 
+  @Synchronized
   private fun reportRecovered() {
+    if (!denied) return
     denied = false
     val msg = "root access restored"
     Log.i(TAG, msg)
@@ -113,10 +142,16 @@ object RootShell {
     lastInitAttemptMs = now
     try {
       val proc = processFactory()
+      val intentionallyClosed = AtomicBoolean(false)
+      val procRefusal = AtomicReference<String?>(null)
       process = proc
       writer = OutputStreamWriter(proc.outputStream)
       reader = BufferedReader(InputStreamReader(proc.inputStream))
+      currentIntentionallyClosed = intentionallyClosed
+      currentProcRefusal = procRefusal
       alive = true
+
+      val myGeneration = generation
 
       // Drain stderr, or it will eventually block the shell.  su's
       // stderr is a pipe with a kernel buffer of a few dozen KB and
@@ -125,33 +160,47 @@ object RootShell {
       // blocks writing, and the command hangs until its timeout.
       // Kept separate from stdout rather than merged, so the marker
       // protocol and every caller that parses output stay unaffected.
+      //
+      // Only mark root as denied if the `su` process itself exits on its own
+      // after emitting a refusal string — normal commands (e.g. `appops` or
+      // `pm`) frequently print "Operation not allowed" / "Permission denied"
+      // on stderr while `su` stays healthy and alive.
       Thread({
         try {
           BufferedReader(InputStreamReader(proc.errorStream)).forEachLine {
             if (it.isNotBlank()) {
               Log.d(TAG, "su stderr: $it")
-              // "Permission denied" here is su itself being
-              // refused, not a command failing — the shell is
-              // about to exit and every command will EPIPE.
-              val l = it.lowercase()
-              if (l.contains("permission denied") ||
-                l.contains("access denied") ||
-                l.contains("not allowed")
-              ) reportDenied(it.trim())
+              val trimmed = it.trim()
+              if (isRefusalStderr(trimmed)) {
+                procRefusal.set(trimmed)
+              }
             }
           }
         } catch (_: Exception) {
           // Shell went away; nothing to report.
         }
+        val refusal = procRefusal.get()
+        if (refusal != null && !intentionallyClosed.get()) {
+          if (proc.isAlive) {
+            try {
+              proc.waitFor(200, TimeUnit.MILLISECONDS)
+            } catch (_: Exception) {
+            }
+          }
+          if (!intentionallyClosed.get() && !proc.isAlive &&
+            (generation == myGeneration || (!alive && process == null))
+          ) {
+            reportDenied(refusal)
+          }
+        }
       }, "RootShell-Err").apply { isDaemon = true; start() }
 
-      val myGeneration = generation
       workerThread = Thread({
         Log.i(TAG, "Root shell worker started (gen $myGeneration)")
         while (alive && generation == myGeneration) {
           try {
             val cmd = commandQueue.poll(5, TimeUnit.SECONDS) ?: continue
-            executeInternal(cmd, myGeneration)
+            executeInternal(cmd, myGeneration, proc, intentionallyClosed, procRefusal)
           } catch (_: InterruptedException) {
             break
           } catch (e: Exception) {
@@ -172,26 +221,55 @@ object RootShell {
   private fun enqueueCommand(cmd: String): Pair<Command, Int>? {
     if (!alive || process == null) init()
     if (!alive || process == null) return null
-    val command = Command(cmd, CountDownLatch(1))
+    val command = Command(cmd)
     commandQueue.put(command)
     return command to generation
   }
 
-  /** Run a command, wait up to [timeoutMs] for completion. Returns exit code. */
+  private fun awaitCommand(
+    command: Command,
+    shellGen: Int,
+    timeoutMs: Long,
+    label: String
+  ): Boolean {
+    val maxQueueWaitMs = queueWaitTimeoutMs
+    if (!command.startedLatch.await(maxQueueWaitMs, TimeUnit.MILLISECONDS)) {
+      if (commandQueue.remove(command)) {
+        Log.w(
+          TAG,
+          "$label timed out waiting in queue after ${maxQueueWaitMs}ms (shell kept alive): ${command.cmd.take(80)}"
+        )
+        return false
+      }
+      // Worker just dequeued it concurrently; wait briefly for startedAtNs publication.
+      command.startedLatch.await(100, TimeUnit.MILLISECONDS)
+    }
+    if (!command.started) {
+      // Shell was torn down while this command was still waiting in the queue.
+      return false
+    }
+    val elapsedExecMs = (System.nanoTime() - command.startedAtNs) / 1_000_000L
+    val remainingExecMs = (timeoutMs - elapsedExecMs).coerceAtLeast(1L)
+    if (!command.latch.await(remainingExecMs, TimeUnit.MILLISECONDS)) {
+      resetShell("$label timed out after ${timeoutMs}ms: ${command.cmd.take(80)}", expectedGeneration = shellGen)
+      return false
+    }
+    return true
+  }
+
+  /** Run a command, wait up to [timeoutMs] of actual execution time for completion. Returns exit code. */
   fun exec(cmd: String, timeoutMs: Long = 5000): Int {
     val (command, shellGen) = enqueueCommand(cmd) ?: return execFallback(cmd)
-    if (!command.latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
-      resetShell("exec timed out after ${timeoutMs}ms: ${cmd.take(80)}", expectedGeneration = shellGen)
+    if (!awaitCommand(command, shellGen, timeoutMs, "exec")) {
       return -1
     }
     return command.exitCode
   }
 
-  /** Run a command and return its stdout. */
+  /** Run a command and return its stdout (timing [timeoutMs] from execution start, not queue enqueue). */
   fun execForOutput(cmd: String, timeoutMs: Long = 5000): String {
     val (command, shellGen) = enqueueCommand(cmd) ?: return execFallbackOutput(cmd)
-    if (!command.latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
-      resetShell("execForOutput timed out after ${timeoutMs}ms: ${cmd.take(80)}", expectedGeneration = shellGen)
+    if (!awaitCommand(command, shellGen, timeoutMs, "execForOutput")) {
       return ""
     }
     return command.output
@@ -208,31 +286,45 @@ object RootShell {
    * is to discard the shell; the next call opens a fresh one.
    */
   @Synchronized
-  private fun resetShell(reason: String, expectedGeneration: Int? = null) {
+  private fun resetShell(
+    reason: String,
+    expectedGeneration: Int? = null,
+    explicitClose: Boolean = false
+  ) {
     if (expectedGeneration != null && generation != expectedGeneration) return
     Log.w(TAG, "Resetting root shell — $reason")
-    teardownShellLocked()
+    teardownShellLocked(explicitClose = explicitClose)
   }
 
   private fun drainPendingCommands() {
     while (true) {
       val pending = commandQueue.poll() ?: break
       pending.exitCode = -1
+      pending.startedLatch.countDown()
       pending.latch.countDown()
     }
   }
 
-  private fun teardownShellLocked() {
+  private fun teardownShellLocked(explicitClose: Boolean) {
     alive = false
     generation++
     val oldProc = process
     val oldWriter = writer
     val oldReader = reader
     val oldWorker = workerThread
+    val oldIntentionallyClosed = currentIntentionallyClosed
     process = null
     writer = null
     reader = null
     workerThread = null
+    currentIntentionallyClosed = null
+    currentProcRefusal = null
+
+    // Mark intentional teardown if requested explicitly OR if we are killing a live shell
+    // (e.g. command timeout) so RootShell-Err never misclassifies our destroy() as su denial.
+    if (explicitClose || oldProc?.isAlive == true) {
+      oldIntentionallyClosed?.set(true)
+    }
 
     // Anything still queued was destined for the shell we just discarded.
     drainPendingCommands()
@@ -298,7 +390,13 @@ object RootShell {
     }
   }
 
-  private fun executeInternal(command: Command, myGeneration: Int) {
+  private fun executeInternal(
+    command: Command,
+    myGeneration: Int,
+    proc: Process,
+    intentionallyClosed: AtomicBoolean,
+    procRefusal: AtomicReference<String?>
+  ) {
     var failure: String? = null
     try {
       val w = writer
@@ -306,6 +404,12 @@ object RootShell {
       if (w == null || r == null) {
         failure = "shell gone before: ${command.cmd.take(80)}"
       } else {
+        // Mark execution start right before writing into `su` so callers measure
+        // execution timeout from actual start rather than queue wait time.
+        command.started = true
+        command.startedAtNs = System.nanoTime()
+        command.startedLatch.countDown()
+
         // Write command, then echo a unique marker + exit code
         w.write("${command.cmd}\necho \"${MARKER}\$?\"\n")
         w.flush()
@@ -330,10 +434,17 @@ object RootShell {
     } catch (e: Exception) {
       failure = "${e.message} during: ${command.cmd.take(80)}"
     } finally {
+      command.startedLatch.countDown()
       command.latch.countDown()
     }
 
     if (failure != null) {
+      // If `su` exited on its own after printing a refusal string on stderr,
+      // surface ROOT DENIED now (RootShell-Err also checks on stderr EOF).
+      val refusal = procRefusal.get()
+      if (refusal != null && !intentionallyClosed.get() && !proc.isAlive && generation == myGeneration) {
+        reportDenied(refusal)
+      }
       // Discard the shell instead of leaving it half-dead.  Clearing
       // `alive` on its own left the worker, the process and both streams
       // in place, so the next command was written into a shell nobody
@@ -344,10 +455,13 @@ object RootShell {
       // connected with no audio.
       Log.w(TAG, "Root shell failed — $failure")
       resetShell(failure, expectedGeneration = myGeneration)
-    } else if (denied) {
-      // A command got all the way through, so whatever was refusing us
-      // has stopped.  Root can be re-granted while the app runs.
-      reportRecovered()
+    } else {
+      // A command got all the way through on a live `su`: clear any non-fatal
+      // command stderr (like `appops` "Operation not allowed") and recover if denied.
+      procRefusal.set(null)
+      if (denied) {
+        reportRecovered()
+      }
     }
   }
 
@@ -376,15 +490,19 @@ object RootShell {
 
   @Synchronized
   fun destroy() {
-    teardownShellLocked()
+    teardownShellLocked(explicitClose = true)
     Log.i(TAG, "Root shell destroyed")
   }
 
+  internal fun currentGenerationForTesting(): Int = generation
+
   @Synchronized
   internal fun resetForTesting() {
-    teardownShellLocked()
+    teardownShellLocked(explicitClose = true)
     denied = false
     lastInitAttemptMs = 0L
+    queueWaitTimeoutMs = DEFAULT_QUEUE_WAIT_TIMEOUT_MS
+    statusCallback = null
     processFactory = { Runtime.getRuntime().exec("su") }
   }
 }

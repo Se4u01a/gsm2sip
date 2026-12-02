@@ -16,15 +16,19 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Regression tests for R3-01: RootShell timeout teardown must terminate the process
- * without deadlocking on BufferedReader.close(), and subsequent commands must recover
- * cleanly on a fresh shell without being killed by the old worker's late exit.
+ * Regression tests for RootShell:
+ * - R3-01: timeout teardown terminates process without deadlocking BufferedReader.close().
+ * - BUG-01: execution timeout starts when the worker starts the command, not on queue enqueue.
+ * - BUG-11: non-fatal stderr refusal from a command on a live `su` does not flip rootState to
+ *   "denied", whereas `su` itself exiting with a refusal message does.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [Build.VERSION_CODES.UPSIDE_DOWN_CAKE])
@@ -97,12 +101,15 @@ class RootShellTest {
   }
 
   private class WorkingFakeProcess(
+    private val stderrProvider: (String) -> String = { "" },
     private val responseProvider: (String) -> String
   ) : Process() {
     val destroyCalls = AtomicInteger(0)
     val aliveFlag = AtomicBoolean(true)
     private val stdoutPipeOut = PipedOutputStream()
     private val stdoutPipeIn = PipedInputStream(stdoutPipeOut, 8192)
+    private val stderrPipeOut = PipedOutputStream()
+    private val stderrPipeIn = PipedInputStream(stderrPipeOut, 8192)
     private val lineBuf = StringBuilder()
     private var lastCommand = ""
 
@@ -119,6 +126,11 @@ class RootShellTest {
             val line = lineBuf.toString()
             lineBuf.setLength(0)
             if (line.startsWith("echo \"___ROOT_SHELL_DONE___")) {
+              val errText = stderrProvider(lastCommand)
+              if (errText.isNotEmpty()) {
+                stderrPipeOut.write("$errText\n".toByteArray(Charsets.UTF_8))
+                stderrPipeOut.flush()
+              }
               val reply = responseProvider(lastCommand)
               val payload = if (reply.isEmpty()) {
                 "___ROOT_SHELL_DONE___0\n"
@@ -137,11 +149,9 @@ class RootShellTest {
       }
     }
 
-    private val emptyErr = ByteArrayInputStream(ByteArray(0))
-
     override fun getOutputStream(): OutputStream = stdinSink
     override fun getInputStream(): InputStream = stdoutPipeIn
-    override fun getErrorStream(): InputStream = emptyErr
+    override fun getErrorStream(): InputStream = stderrPipeIn
     override fun isAlive(): Boolean = aliveFlag.get()
     override fun waitFor(): Int = 0
     override fun exitValue(): Int = if (aliveFlag.get()) throw IllegalThreadStateException() else 0
@@ -157,11 +167,37 @@ class RootShellTest {
         stdoutPipeIn.close()
       } catch (_: Exception) {
       }
+      try {
+        stderrPipeOut.close()
+      } catch (_: Exception) {
+      }
+      try {
+        stderrPipeIn.close()
+      } catch (_: Exception) {
+      }
     }
 
     override fun destroyForcibly(): Process {
       destroy()
       return this
+    }
+  }
+
+  private class RefusingFakeProcess(stderrMessage: String) : Process() {
+    private val aliveFlag = AtomicBoolean(false)
+    private val sinkOut = ByteArrayOutputStream()
+    private val eofStdout = ByteArrayInputStream(ByteArray(0))
+    private val errStream = ByteArrayInputStream("$stderrMessage\n".toByteArray(Charsets.UTF_8))
+
+    override fun getOutputStream(): OutputStream = sinkOut
+    override fun getInputStream(): InputStream = eofStdout
+    override fun getErrorStream(): InputStream = errStream
+    override fun isAlive(): Boolean = aliveFlag.get()
+    override fun waitFor(): Int = 1
+    override fun waitFor(timeout: Long, unit: TimeUnit): Boolean = true
+    override fun exitValue(): Int = 1
+    override fun destroy() {
+      aliveFlag.set(false)
     }
   }
 
@@ -219,5 +255,131 @@ class RootShellTest {
     } finally {
       stubborn.releaseGate.countDown()
     }
+  }
+
+  @Test
+  fun queuedCommandWaitsForSlowPredecessorWithoutKillingShell() {
+    val slowStarted = CountDownLatch(1)
+    val releaseSlow = CountDownLatch(1)
+    val working = WorkingFakeProcess { cmd ->
+      if (cmd == "slow-cmd") {
+        slowStarted.countDown()
+        releaseSlow.await(5, TimeUnit.SECONDS)
+        "slow-done"
+      } else {
+        "fast:$cmd"
+      }
+    }
+    val spawnCount = AtomicInteger(0)
+    RootShell.processFactory = {
+      spawnCount.incrementAndGet()
+      working
+    }
+
+    val slowResult = AtomicReference<String>()
+    val slowThread = Thread {
+      slowResult.set(RootShell.execForOutput("slow-cmd", timeoutMs = 4_000L))
+    }
+    slowThread.start()
+    assertTrue("Slow command should have started executing", slowStarted.await(2, TimeUnit.SECONDS))
+    val genBefore = RootShell.currentGenerationForTesting()
+
+    // Enqueue a second command with a SHORT execution timeout (150 ms) while slow-cmd holds the shell
+    // for 350 ms. Under the old bug, fast-cmd timed out in the queue and killed `su` mid slow-cmd.
+    val fastResult = AtomicReference<String>()
+    val fastThread = Thread {
+      fastResult.set(RootShell.execForOutput("fast-cmd", timeoutMs = 150L))
+    }
+    fastThread.start()
+
+    Thread.sleep(350L)
+    releaseSlow.countDown()
+
+    slowThread.join(3_000L)
+    fastThread.join(3_000L)
+
+    assertEquals("slow-done", slowResult.get())
+    assertEquals("fast:fast-cmd", fastResult.get())
+    assertEquals(
+      "Shell must not be reset while predecessor is healthy",
+      genBefore,
+      RootShell.currentGenerationForTesting()
+    )
+    assertEquals("No shell respawn should occur", 1, spawnCount.get())
+    assertEquals(0, working.destroyCalls.get())
+  }
+
+  @Test
+  fun queueWaitTimeoutCancelsQueuedCommandWithoutResettingHealthyShell() {
+    val slowStarted = CountDownLatch(1)
+    val releaseSlow = CountDownLatch(1)
+    val working = WorkingFakeProcess { cmd ->
+      if (cmd == "slow-cmd") {
+        slowStarted.countDown()
+        releaseSlow.await(5, TimeUnit.SECONDS)
+        "slow-ok"
+      } else {
+        "after:$cmd"
+      }
+    }
+    RootShell.processFactory = { working }
+    RootShell.queueWaitTimeoutMs = 120L
+
+    val slowResult = AtomicReference<String>()
+    val slowThread = Thread {
+      slowResult.set(RootShell.execForOutput("slow-cmd", timeoutMs = 4_000L))
+    }
+    slowThread.start()
+    assertTrue(slowStarted.await(2, TimeUnit.SECONDS))
+    val genBefore = RootShell.currentGenerationForTesting()
+
+    // Queued command hits queueWaitTimeoutMs (120 ms): it must return -1 without killing `su`.
+    val queuedRc = RootShell.exec("queued-too-long", timeoutMs = 5_000L)
+    assertEquals(-1, queuedRc)
+    assertEquals("Queue timeout must keep healthy shell alive", genBefore, RootShell.currentGenerationForTesting())
+    assertEquals(0, working.destroyCalls.get())
+
+    releaseSlow.countDown()
+    slowThread.join(3_000L)
+    assertEquals("slow-ok", slowResult.get())
+    assertEquals("after:next", RootShell.execForOutput("next", timeoutMs = 2_000L))
+  }
+
+  @Test
+  fun commandStderrRefusalOnLiveShellDoesNotMarkRootDenied() {
+    val statuses = CopyOnWriteArrayList<String>()
+    RootShell.statusCallback = { statuses.add(it) }
+    val working = WorkingFakeProcess(
+      stderrProvider = { cmd ->
+        if (cmd.startsWith("appops")) "Operation not allowed" else ""
+      },
+      responseProvider = { cmd -> "ran:$cmd" }
+    )
+    RootShell.processFactory = { working }
+
+    assertEquals("ran:appops set test", RootShell.execForOutput("appops set test", timeoutMs = 2_000L))
+    Thread.sleep(50L)
+
+    assertEquals("ok", RootShell.rootState())
+    assertTrue("Live su must not report ROOT DENIED on command stderr: $statuses", statuses.isEmpty())
+    assertEquals("ran:id", RootShell.execForOutput("id", timeoutMs = 2_000L))
+    assertEquals("ok", RootShell.rootState())
+  }
+
+  @Test
+  fun exitingSuWithRefusalStderrMarksRootDeniedAndNotifiesCallback() {
+    val deniedLatch = CountDownLatch(1)
+    val statuses = CopyOnWriteArrayList<String>()
+    RootShell.statusCallback = {
+      statuses.add(it)
+      if (it.contains("ROOT DENIED")) deniedLatch.countDown()
+    }
+    RootShell.processFactory = { RefusingFakeProcess("su: Permission denied") }
+
+    val rc = RootShell.exec("id", timeoutMs = 2_000L)
+    assertEquals(-1, rc)
+    assertTrue("Expected ROOT DENIED status callback", deniedLatch.await(2, TimeUnit.SECONDS))
+    assertEquals("denied", RootShell.rootState())
+    assertTrue(statuses.any { it.contains("Permission denied") })
   }
 }

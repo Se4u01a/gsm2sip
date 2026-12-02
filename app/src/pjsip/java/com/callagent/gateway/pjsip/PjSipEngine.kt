@@ -66,6 +66,7 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -75,6 +76,8 @@ import java.util.concurrent.atomic.AtomicLong
  * Strict architectural invariants:
  *  - Every PJSUA2 API call from Kotlin executes on the single dedicated `sip-control` thread
  *    registered via `Endpoint.libRegisterThread("sip-control")`.
+ *  - Blocking DNS lookups run off `sip-control` on a dedicated `sip-dns` executor so slow
+ *    or broken DNS never stalls call control (`hangup`, `answer`, `makeCall`).
  *  - Strong references to [Endpoint], [LogWriter], [Account], [ToneGenerator] and active [Call]
  *    instances are held explicitly; `delete()` is ALWAYS called on `sip-control` and NEVER from
  *    inside a PJSIP callback or JVM finalizer.
@@ -86,7 +89,12 @@ import java.util.concurrent.atomic.AtomicLong
  *    `GsmAudioPort` (8 kHz or 16 kHz) locked for the lifetime of the call across hold/re-INVITE;
  *    diagnostic modes (`TONE`, `LOOPBACK`, `SILENCE`) remain available via config.
  */
-class PjSipEngine : SipEngine {
+class PjSipEngine(
+  private val dnsResolver: (String) -> List<String> = { defaultResolveServerIps(it) },
+  private val allowedIpsSink: (List<String>) -> Unit = { PjSipNativeBridge.updateAllowedServerIps(it) },
+  private val dnsResolveTimeoutMs: Long = DNS_RESOLVE_TIMEOUT_MS,
+  private val dnsRetryDelayMs: Long = DNS_RETRY_DELAY_MS
+) : SipEngine {
 
   private val controlLock = Any()
   private var controlShutdown = false
@@ -95,8 +103,16 @@ class PjSipEngine : SipEngine {
       Thread(r, "sip-control").apply { isDaemon = true }
     }
 
+  private val dnsLock = Any()
+  private var dnsShutdown = false
+  private val dnsExecutor: ScheduledExecutorService =
+    Executors.newSingleThreadScheduledExecutor { r ->
+      Thread(r, "sip-dns").apply { isDaemon = true }
+    }
+
   private val started = AtomicBoolean(false)
   private val stopping = AtomicBoolean(false)
+
   @Volatile
   private var backoff = RegistrationBackoffPolicy()
   private val nextDialogGeneration = AtomicLong()
@@ -110,8 +126,13 @@ class PjSipEngine : SipEngine {
   @Volatile
   private var activeConfig: SipConfig? = null
 
+  private val dnsStateLock = Any()
+
   @Volatile
   private var serverDnsResolved: Boolean = false
+
+  @Volatile
+  private var lastAllowedServerIps: List<String> = emptyList()
 
   override val isRegistered: Boolean get() = registeredFlag
   override val username: String get() = activeConfig?.username.orEmpty()
@@ -131,6 +152,9 @@ class PjSipEngine : SipEngine {
 
   @Volatile
   private var pendingIpChange: ScheduledFuture<*>? = null
+
+  @Volatile
+  private var pendingDnsRetry: ScheduledFuture<*>? = null
 
   @Volatile
   private var pendingIpChangeLocalIp: String = ""
@@ -159,6 +183,35 @@ class PjSipEngine : SipEngine {
       if (controlShutdown || stopping.get()) return null
       try {
         controlExecutor.schedule(action, delayMs, TimeUnit.MILLISECONDS)
+      } catch (_: RejectedExecutionException) {
+        null
+      }
+    }
+
+  private fun executeOnDns(action: () -> Unit): Boolean = synchronized(dnsLock) {
+    if (dnsShutdown || stopping.get()) return false
+    try {
+      dnsExecutor.execute(action)
+      true
+    } catch (_: RejectedExecutionException) {
+      false
+    }
+  }
+
+  private fun <T> submitOnDns(task: Callable<T>): Future<T>? = synchronized(dnsLock) {
+    if (dnsShutdown || stopping.get()) return null
+    try {
+      dnsExecutor.submit(task)
+    } catch (_: RejectedExecutionException) {
+      null
+    }
+  }
+
+  private fun scheduleOnDns(delayMs: Long, action: () -> Unit): ScheduledFuture<*>? =
+    synchronized(dnsLock) {
+      if (dnsShutdown || stopping.get()) return null
+      try {
+        dnsExecutor.schedule(action, delayMs, TimeUnit.MILLISECONDS)
       } catch (_: RejectedExecutionException) {
         null
       }
@@ -208,6 +261,13 @@ class PjSipEngine : SipEngine {
     pendingRegRetry = null
     pendingIpChange?.cancel(false)
     pendingIpChange = null
+    pendingDnsRetry?.cancel(false)
+    pendingDnsRetry = null
+
+    synchronized(dnsLock) {
+      dnsShutdown = true
+      dnsExecutor.shutdownNow()
+    }
 
     val stopFuture = synchronized(controlLock) {
       if (controlShutdown) {
@@ -240,9 +300,9 @@ class PjSipEngine : SipEngine {
     pendingRegRetry?.cancel(false)
     pendingRegRetry = null
     backoff.reset()
+    activeConfig?.server?.let { refreshAllowedServerIpsAsync(it, "manual-retry") }
     executeOnControl {
       ensureThreadRegistered()
-      activeConfig?.server?.let { refreshAllowedServerIps(it) }
       val acc = account ?: return@executeOnControl
       try {
         emitLog("Manual registration retry triggered")
@@ -281,10 +341,13 @@ class PjSipEngine : SipEngine {
         } else {
           cfg
         }
-        val ips = refreshAllowedServerIps(updatedCfg.server)
+        // Kick off non-blocking DNS refresh on sip-dns so sip-control never stalls on network flaps.
+        refreshAllowedServerIpsAsync(updatedCfg.server, "ip-change")
+        val cachedIps = lastAllowedServerIps
         emitLog(
           "Network IP change -> PJSIP handleIpChange " +
-            "(localIp=${updatedCfg.localIp.ifEmpty { "auto" }}, server IPs=${ips.joinToString()})"
+            "(localIp=${updatedCfg.localIp.ifEmpty { "auto" }}, " +
+            "cached server IPs=${cachedIps.joinToString().ifEmpty { "<pending-dns>" }})"
         )
         val param = IpChangeParam()
         param.restartListener = true
@@ -493,13 +556,24 @@ class PjSipEngine : SipEngine {
 
     // Install C++ pre-transaction SIP filter BEFORE creating transports so zero
     // unfiltered packets can ever reach the transaction layer.
-    val (serverIps, resolved) = resolveServerIps(cfg.server)
-    serverDnsResolved = resolved
+    val (serverIps, resolved) = resolveServerIpsBounded(cfg.server)
+    synchronized(dnsStateLock) {
+      serverDnsResolved = resolved
+      lastAllowedServerIps = serverIps
+    }
     val filterRc = PjSipNativeBridge.installSipFilter(serverIps)
     if (filterRc != 0) {
       throw IllegalStateException("installSipFilter failed with status $filterRc")
     }
-    emitLog("SIP filter installed (allowed server IPs: ${serverIps.joinToString()}, dnsResolved=$resolved)")
+    if (resolved) {
+      emitLog("SIP filter installed (allowed server IPs: ${serverIps.joinToString()})")
+    } else {
+      emitLog(
+        "WARN: DNS resolution for ${cfg.server} failed/timed out at startup — " +
+          "SIP filter installed with empty allowlist until DNS recovers"
+      )
+      scheduleDnsRetry(cfg.server)
+    }
 
     val udpCfg = TransportConfig()
     udpCfg.port = cfg.localPort.toLong()
@@ -612,7 +686,10 @@ class PjSipEngine : SipEngine {
     endpoint = null
 
     logWriter = null
-    serverDnsResolved = false
+    synchronized(dnsStateLock) {
+      serverDnsResolved = false
+      lastAllowedServerIps = emptyList()
+    }
   }
 
   private fun buildAccountConfig(cfg: SipConfig): AccountConfig {
@@ -670,37 +747,116 @@ class PjSipEngine : SipEngine {
     emitLog("Codecs configured: PCMA(255), PCMU(250), G722(245); all others disabled")
   }
 
-  private fun resolveServerIps(server: String): Pair<List<String>, Boolean> {
+  /**
+   * Resolves [server] to numeric IP strings without ever falling back to inserting a raw
+   * hostname into [SipFilterPolicy] (PJSIP `rdata->pkt_info.src_name` is always numeric).
+   * IP literals short-circuit without invoking DNS.
+   */
+  internal fun resolveServerIpsSync(server: String): Pair<List<String>, Boolean> {
+    val trimmed = server.trim()
+    if (trimmed.isEmpty()) return emptyList<String>() to false
+    if (isIpLiteral(trimmed)) {
+      return listOf(stripBracketsAndScope(trimmed)) to true
+    }
     val out = LinkedHashSet<String>()
-    var resolved = false
     try {
-      for (addr in InetAddress.getAllByName(server)) {
-        addr.hostAddress?.let {
-          out.add(it)
-          resolved = true
+      for (rawIp in dnsResolver(trimmed)) {
+        val candidate = stripBracketsAndScope(rawIp)
+        if (isIpLiteral(candidate)) {
+          out.add(candidate)
         }
       }
     } catch (e: Exception) {
-      Log.w(TAG, "DNS resolution for $server failed: ${e.message}")
+      Log.w(TAG, "DNS resolution for $trimmed failed: ${e.message}")
     }
-    if (out.isEmpty()) {
-      out.add(server.trim())
-    }
-    return out.toList() to resolved
+    return if (out.isNotEmpty()) out.toList() to true else emptyList<String>() to false
   }
 
-  private fun refreshAllowedServerIps(server: String): List<String> {
-    val (ips, resolved) = resolveServerIps(server)
-    if (resolved) {
-      val wasResolved = serverDnsResolved
-      serverDnsResolved = true
-      PjSipNativeBridge.updateAllowedServerIps(ips)
-      if (!wasResolved) {
-        emitLog("SIP filter allowed server IPs updated after DNS recovery: ${ips.joinToString()}")
-      }
+  /**
+   * Bounded startup DNS resolution executed on `sip-dns` so startup never hangs on broken DNS.
+   */
+  internal fun resolveServerIpsBounded(server: String): Pair<List<String>, Boolean> {
+    val trimmed = server.trim()
+    if (trimmed.isEmpty()) return emptyList<String>() to false
+    if (isIpLiteral(trimmed)) {
+      return listOf(stripBracketsAndScope(trimmed)) to true
     }
-    return ips
+    val future = submitOnDns(Callable { resolveServerIpsSync(trimmed) })
+      ?: return emptyList<String>() to false
+    return try {
+      future.get(dnsResolveTimeoutMs, TimeUnit.MILLISECONDS)
+    } catch (_: TimeoutException) {
+      future.cancel(true)
+      Log.w(TAG, "DNS resolution for $trimmed timed out after ${dnsResolveTimeoutMs}ms")
+      emptyList<String>() to false
+    } catch (e: Exception) {
+      Log.w(TAG, "DNS resolution for $trimmed failed: ${e.message}")
+      emptyList<String>() to false
+    }
   }
+
+  private fun applyResolvedServerIps(ips: List<String>, reason: String) {
+    val changed: Boolean
+    val recovered: Boolean
+    synchronized(dnsStateLock) {
+      recovered = !serverDnsResolved
+      changed = recovered || lastAllowedServerIps != ips
+      serverDnsResolved = true
+      lastAllowedServerIps = ips
+    }
+    pendingDnsRetry?.cancel(false)
+    pendingDnsRetry = null
+    if (changed) {
+      allowedIpsSink(ips)
+      val tag = if (reason.isNotEmpty()) " ($reason)" else ""
+      emitLog(
+        if (recovered) {
+          "SIP filter allowed server IPs updated after DNS recovery$tag: ${ips.joinToString()}"
+        } else {
+          "SIP filter allowed server IPs updated$tag: ${ips.joinToString()}"
+        }
+      )
+    }
+  }
+
+  private fun scheduleDnsRetry(server: String) {
+    if (stopping.get() || server.isBlank() || isIpLiteral(server.trim())) return
+    pendingDnsRetry?.cancel(false)
+    pendingDnsRetry = scheduleOnDns(dnsRetryDelayMs) {
+      if (stopping.get()) return@scheduleOnDns
+      refreshAllowedServerIpsOnDnsThread(server, "dns-retry")
+    }
+  }
+
+  private fun refreshAllowedServerIpsOnDnsThread(server: String, reason: String) {
+    if (stopping.get()) return
+    val (ips, resolved) = resolveServerIpsSync(server)
+    if (stopping.get()) return
+    if (resolved && ips.isNotEmpty()) {
+      applyResolvedServerIps(ips, reason)
+    } else {
+      Log.w(TAG, "DNS refresh for $server failed ($reason) — keeping previous SIP filter allowlist")
+      scheduleDnsRetry(server)
+    }
+  }
+
+  /**
+   * Schedules a non-blocking SIP filter IP refresh on `sip-dns` so `sip-control` never blocks
+   * on `InetAddress.getAllByName`. Safe to invoke from any thread.
+   */
+  internal fun refreshAllowedServerIpsAsync(server: String, reason: String = ""): Boolean {
+    val trimmed = server.trim()
+    if (trimmed.isEmpty() || stopping.get()) return false
+    if (isIpLiteral(trimmed)) {
+      applyResolvedServerIps(listOf(stripBracketsAndScope(trimmed)), reason)
+      return true
+    }
+    return executeOnDns {
+      refreshAllowedServerIpsOnDnsThread(trimmed, reason)
+    }
+  }
+
+  internal fun runOnControlForTesting(action: () -> Unit): Boolean = executeOnControl(action)
 
   private fun ensureThreadRegistered() {
     val ep = endpoint ?: return
@@ -734,7 +890,7 @@ class PjSipEngine : SipEngine {
     pendingRegRetry = scheduleOnControl(delayMs) {
       if (stopping.get() || !started.get()) return@scheduleOnControl
       ensureThreadRegistered()
-      activeConfig?.server?.let { refreshAllowedServerIps(it) }
+      activeConfig?.server?.let { refreshAllowedServerIpsAsync(it, "reg-retry") }
       val acc = account ?: return@scheduleOnControl
       try {
         acc.setRegistration(true)
@@ -790,16 +946,12 @@ class PjSipEngine : SipEngine {
         pendingRegRetry = null
         backoff.reset()
         emitLog("SIP REGISTERED ($code $reason, expires=${exp}s)")
-        // If DNS failed transiently at startup, refresh allowed server IPs now that
-        // REGISTER succeeded so incoming SIP requests from FreeSWITCH are not 403'd.
-        if (!serverDnsResolved) {
-          val server = activeConfig?.server
-          if (!server.isNullOrBlank()) {
-            executeOnControl {
-              ensureThreadRegistered()
-              refreshAllowedServerIps(server)
-            }
-          }
+        // Refresh allowed server IPs asynchronously on every successful registration/re-registration
+        // so both initial DNS failures and later DNS failover / round-robin IP rotations are picked up
+        // without blocking sip-control.
+        val server = activeConfig?.server
+        if (!server.isNullOrBlank()) {
+          refreshAllowedServerIpsAsync(server, "reg-ok")
         }
       } else {
         emitLog("SIP registration state: $code $reason (expires=${exp}s)")
@@ -970,11 +1122,13 @@ class PjSipEngine : SipEngine {
                 emitLog("Media $stateLabel callId=$id slot=$slot codec=$codecName/${clockRate}Hz portRate=${reportedRate}Hz")
                 listener?.onCallMediaActive(handle, slot, codecName, reportedRate, onHold = isRemoteHold)
               }
+
               AudioConnectOutcome.PENDING_ASYNC -> {
                 // Media readiness will be published once onAudioMediaOpCompleted confirms
                 // BOTH conference directions succeeded.
                 audioHandled = true
               }
+
               AudioConnectOutcome.FAILED -> {
                 val detail = "Media connect failed callId=$id slot=$slot codec=$codecName/${clockRate}Hz"
                 emitLog("ERROR: $detail")
@@ -1041,6 +1195,7 @@ class PjSipEngine : SipEngine {
           }
           return true
         }
+
         BidirectionalConfConnectTracker.StepResult.FAILED -> {
           if (pending != null) {
             emitLog(
@@ -1301,6 +1456,8 @@ class PjSipEngine : SipEngine {
     private const val OP_TIMEOUT_MS = 5_000L
     private const val STAT_TIMEOUT_MS = 250L
     private const val IP_CHANGE_DEBOUNCE_MS = 1_500L
+    private const val DNS_RESOLVE_TIMEOUT_MS = 3_000L
+    private const val DNS_RETRY_DELAY_MS = 15_000L
     private const val SESSION_TIMER_MIN_SE_SEC = 90L
     private const val SESSION_TIMER_EXPIRES_SEC = 1800L
 
@@ -1317,6 +1474,45 @@ class PjSipEngine : SipEngine {
         msg.contains("--begin msg--") ||
         (msg.contains("TX ") && msg.contains(" bytes ")) ||
         (msg.contains("RX ") && msg.contains(" bytes "))
+
+    internal fun stripBracketsAndScope(raw: String): String {
+      var s = raw.trim()
+      if (s.length >= 2 && s.first() == '[' && s.last() == ']') {
+        s = s.substring(1, s.length - 1).trim()
+      }
+      val pct = s.indexOf('%')
+      if (pct >= 0) {
+        s = s.substring(0, pct).trim()
+      }
+      return s
+    }
+
+    internal fun isIpLiteral(raw: String): Boolean {
+      val s = stripBracketsAndScope(raw)
+      if (s.isEmpty()) return false
+      if (s.contains(':')) {
+        val colonCount = s.count { it == ':' }
+        if (colonCount < 2) return false
+        return s.all { ch -> ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' || ch == ':' || ch == '.' }
+      }
+      val parts = s.split('.')
+      if (parts.size != 4) return false
+      return parts.all { part ->
+        part.isNotEmpty() && part.length <= 3 && part.all { it.isDigit() } && (part.toIntOrNull() ?: -1) in 0..255
+      }
+    }
+
+    private fun defaultResolveServerIps(server: String): List<String> {
+      val out = LinkedHashSet<String>()
+      for (addr in InetAddress.getAllByName(server)) {
+        val host = addr.hostAddress ?: continue
+        val cleaned = stripBracketsAndScope(host)
+        if (cleaned.isNotEmpty()) {
+          out.add(cleaned)
+        }
+      }
+      return out.toList()
+    }
 
     // From PJPROJECT 2.18 pjmedia/include/pjmedia/stream.h (not re-exported in SWIG symbols.i).
     private const val PJMEDIA_STREAM_DTMF_IS_UPDATE: Long = 1L shl 0

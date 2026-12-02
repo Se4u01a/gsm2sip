@@ -2130,6 +2130,102 @@ class PjCallOrchestratorTest {
     assertTrue("Expected DUMP TIMEOUT detail in '$timeoutLine'", timeoutLine.contains("DUMP TIMEOUT"))
   }
 
+  @Test
+  fun incomingSipAndGsmCallsCancelPendingDiallerWaitingOnAudioHalDrain() {
+    val context = RuntimeEnvironment.getApplication()
+    context.getSharedPreferences("gateway", Context.MODE_PRIVATE).edit()
+      .putBoolean("stage1_sip_only", false).commit()
+
+    val engine = TestEngine()
+    val dialedDestinations = CopyOnWriteArrayList<String>()
+    val firstAudioStarted = CountDownLatch(1)
+    val dumpRef = AtomicReference(TELEPHONY_TX_BUSY_DUMP)
+    val drainPolls = AtomicInteger(0)
+    val firstDrainPollReached = CountDownLatch(1)
+    val sipDialedAfterDrain = CountDownLatch(1)
+    val stateInfos = CopyOnWriteArrayList<String>()
+
+    val bridge = PjCallOrchestrator(
+      context = context,
+      sipEngine = engine,
+      audioMode = Stage1AudioMode.GSM_BRIDGE,
+      audioSessionFactory = { rate, gen, statProvider ->
+        FakeAudioSession(
+          portRateHz = rate,
+          generation = gen,
+          streamStatProvider = statProvider,
+          onStartHook = { firstAudioStarted.countDown() }
+        )
+      },
+      ensureAppOps = {},
+      audioStopSettleDelayMsProvider = { 500L },
+      audioFlingerDumpProvider = {
+        drainPolls.incrementAndGet()
+        firstDrainPollReached.countDown()
+        dumpRef.get()
+      },
+      gsmDialer = { dst, _, _ ->
+        dialedDestinations.add(dst)
+        if (dst == "+79005556677") sipDialedAfterDrain.countDown()
+        true
+      },
+      gsmAnswerer = {},
+      gsmRejecter = {},
+      gsmHanger = {},
+      halDrainPollIntervalMs = 20L,
+      audioReadyWaitTimeoutMs = 5_000L,
+      gsmWatchdogIntervalMs = 0L,
+      rtpWatchdogIntervalMs = 0L
+    )
+    bridge.listener = object : BridgeListener {
+      override fun onStateChanged(state: BridgeState, info: String) {
+        stateInfos.add(info)
+      }
+
+      override fun onError(error: String) = throw AssertionError(error)
+      override fun onRtpStats(stats: String) = Unit
+    }
+
+    bridge.start()
+    try {
+      // Establish and tear down a first call so audioReady becomes false while HAL drains.
+      val firstSip = SipCallHandle(1, 1)
+      val firstGsm = fakeCallWithState(Call.STATE_ACTIVE)
+      bridge.onIncomingCall(SipIncomingInvite(firstSip, "", "", "+79001110000", null))
+      bridge.onGsmCallActive(firstGsm)
+      bridge.onCallMediaActive(firstSip, 2, "PCMA", 8000)
+      bridge.onCallProgress(firstSip, SipCallProgressState.CONFIRMED, 200, "OK")
+      assertTrue("First audio session did not start", firstAudioStarted.await(3, TimeUnit.SECONDS))
+
+      bridge.onCallEnded(SipCallEndInfo(firstSip, 200, "BYE"))
+      assertTrue("HAL drain poll did not start", firstDrainPollReached.await(3, TimeUnit.SECONDS))
+
+      // Queue a local dialler call while HAL is still busy (audioReady == false).
+      bridge.initiateDiallerCall("+79009998877")
+
+      // Incoming SIP INVITE arrives while dialler is pending: it must cancel pendingDialNumber
+      // and take priority cleanly without leaving pendingDialNumber dangling.
+      val secondSip = SipCallHandle(2, 2)
+      bridge.onIncomingCall(SipIncomingInvite(secondSip, "", "", "+79005556677", null))
+
+      // Let HAL drain complete: ONLY the incoming SIP destination must be dialed, never the dialler!
+      dumpRef.set(TELEPHONY_TX_STANDBY_DUMP)
+      assertTrue("Pending incoming SIP call should dial once HAL drains", sipDialedAfterDrain.await(3, TimeUnit.SECONDS))
+
+      assertTrue(
+        "Expected cancellation state notice, got $stateInfos",
+        stateInfos.any { it.contains("Dialler call cancelled: incoming call") }
+      )
+      assertTrue(
+        "Cancelled dialler number must never be dialed: $dialedDestinations",
+        !dialedDestinations.contains("+79009998877")
+      )
+      assertEquals(listOf("+79001110000", "+79005556677"), dialedDestinations)
+    } finally {
+      bridge.stop()
+    }
+  }
+
   private class FakeAudioSession(
     val portRateHz: Int,
     val generation: Int,

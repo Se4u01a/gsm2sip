@@ -98,6 +98,13 @@ public:
         if (s.size() >= 2 && s.front() == '[' && s.back() == ']') {
             s = s.substr(1, s.size() - 2);
         }
+        // Strip IPv6 zone/scope suffix (e.g. "fe80::1%wlan0" -> "fe80::1") so Java
+        // Inet6Address.getHostAddress() matches PJSIP rdata->pkt_info.src_name.
+        const size_t pct = s.find('%');
+        if (pct != std::string::npos) {
+            s.erase(pct);
+            s = trim(s);
+        }
         // Strip IPv4-mapped IPv6 prefix "::ffff:" if present so dual-stack sockets match IPv4.
         std::string lower = toLower(s);
         constexpr const char* kV4MappedPrefix = "::ffff:";

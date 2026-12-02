@@ -1,12 +1,23 @@
 package com.callagent.gateway.pjsip
 
+import android.os.Build
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [Build.VERSION_CODES.UPSIDE_DOWN_CAKE])
 class PjSipEngineSupportTest {
 
   @Test
@@ -168,5 +179,100 @@ class PjSipEngineSupportTest {
     )
     assertTrue(PjSipEngine.isSipWireTrace("--begin msg--\nINVITE sip:100@172.16.10.113 SIP/2.0"))
     assertFalse(PjSipEngine.isSipWireTrace("pjsua_core.c  PJSUA state changed: INIT --> STARTING"))
+  }
+
+  @Test
+  fun slowDnsRefreshDoesNotBlockSipControlThread() {
+    val dnsStarted = CountDownLatch(1)
+    val releaseDns = CountDownLatch(1)
+    val sinkUpdates = CopyOnWriteArrayList<List<String>>()
+    val updatedLatch = CountDownLatch(1)
+
+    val engine = PjSipEngine(
+      dnsResolver = {
+        dnsStarted.countDown()
+        releaseDns.await(5, TimeUnit.SECONDS)
+        listOf("172.16.10.200")
+      },
+      allowedIpsSink = { ips ->
+        sinkUpdates.add(ips)
+        updatedLatch.countDown()
+      }
+    )
+
+    try {
+      assertTrue(engine.refreshAllowedServerIpsAsync("pbx.example.com", "test-slow"))
+      assertTrue("DNS lookup should start on sip-dns", dnsStarted.await(2, TimeUnit.SECONDS))
+
+      // While DNS is blocked, sip-control MUST execute call-control tasks immediately.
+      val controlRan = CountDownLatch(1)
+      val controlThreadName = AtomicReference<String>()
+      val startMs = System.currentTimeMillis()
+      assertTrue(
+        engine.runOnControlForTesting {
+          controlThreadName.set(Thread.currentThread().name)
+          controlRan.countDown()
+        }
+      )
+      assertTrue("sip-control must not be blocked by DNS", controlRan.await(500, TimeUnit.MILLISECONDS))
+      assertTrue("sip-control took too long", System.currentTimeMillis() - startMs < 500L)
+      assertEquals("sip-control", controlThreadName.get())
+
+      releaseDns.countDown()
+      assertTrue("Resolved IPs should reach sink once DNS finishes", updatedLatch.await(2, TimeUnit.SECONDS))
+      assertEquals(listOf(listOf("172.16.10.200")), sinkUpdates)
+    } finally {
+      releaseDns.countDown()
+      engine.stop()
+    }
+  }
+
+  @Test
+  fun failedDnsNeverInsertsRawHostnameAndFailoverUpdatesAllowedIps() {
+    val dnsCalls = AtomicInteger(0)
+    val currentAnswer = AtomicReference<List<String>>(emptyList())
+    val sinkUpdates = CopyOnWriteArrayList<List<String>>()
+    val firstResolveLatch = CountDownLatch(1)
+    val failoverLatch = CountDownLatch(1)
+
+    val engine = PjSipEngine(
+      dnsResolver = {
+        dnsCalls.incrementAndGet()
+        currentAnswer.get()
+      },
+      allowedIpsSink = { ips ->
+        sinkUpdates.add(ips)
+        if (ips == listOf("172.16.10.113")) firstResolveLatch.countDown()
+        if (ips == listOf("172.16.10.114")) failoverLatch.countDown()
+      },
+      dnsRetryDelayMs = 60_000L
+    )
+
+    try {
+      // Failed DNS for a hostname MUST return empty list (not raw hostname) and resolved=false.
+      val (failedIps, failedOk) = engine.resolveServerIpsBounded("pbx.example.com")
+      assertFalse(failedOk)
+      assertTrue("Raw hostname must never enter allowlist: $failedIps", failedIps.isEmpty())
+
+      // IP literal (including IPv6 with scope) bypasses DNS completely.
+      val callsBeforeLiteral = dnsCalls.get()
+      val (literalIps, literalOk) = engine.resolveServerIpsBounded("[fe80::1%wlan0]")
+      assertTrue(literalOk)
+      assertEquals(listOf("fe80::1"), literalIps)
+      assertEquals("IP literal must not invoke DNS resolver", callsBeforeLiteral, dnsCalls.get())
+
+      // First DNS recovery updates allowlist.
+      currentAnswer.set(listOf("172.16.10.113"))
+      assertTrue(engine.refreshAllowedServerIpsAsync("pbx.example.com", "reg-ok"))
+      assertTrue(firstResolveLatch.await(2, TimeUnit.SECONDS))
+
+      // Subsequent DNS failover to a new IP updates allowlist again (BUG-05).
+      currentAnswer.set(listOf("172.16.10.114"))
+      assertTrue(engine.refreshAllowedServerIpsAsync("pbx.example.com", "reg-ok"))
+      assertTrue(failoverLatch.await(2, TimeUnit.SECONDS))
+      assertEquals(listOf(listOf("172.16.10.113"), listOf("172.16.10.114")), sinkUpdates)
+    } finally {
+      engine.stop()
+    }
   }
 }

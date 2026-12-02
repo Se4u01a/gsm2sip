@@ -4,7 +4,9 @@
 #include <jni.h>
 #include <pjsua-lib/pjsua.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -25,8 +27,20 @@ std::mutex g_portsMutex;
 std::unique_ptr<gsm2sip::GsmAudioPort> g_port8k;
 std::unique_ptr<gsm2sip::GsmAudioPort> g_port16k;
 
+// Lock-free published snapshots of each port's SPSC Queues for the 20 ms audio hot path.
+// Updated under g_portsMutex during create/destroy; read via atomic_load in push/pop/stats
+// so real-time audio threads never contend with pjsua_conf_connect/disconnect/destroy.
+std::shared_ptr<gsm2sip::GsmAudioPort::Queues> g_queues8k;
+std::shared_ptr<gsm2sip::GsmAudioPort::Queues> g_queues16k;
+
 gsm2sip::GsmAudioPort* selectPortLocked(jint sampleRateHz) {
     return (sampleRateHz == 8000) ? g_port8k.get() : g_port16k.get();
+}
+
+std::shared_ptr<gsm2sip::GsmAudioPort::Queues> loadQueues(jint sampleRateHz) noexcept {
+    return std::atomic_load_explicit(
+        (sampleRateHz == 8000) ? &g_queues8k : &g_queues16k,
+        std::memory_order_acquire);
 }
 
 std::vector<std::string> jstringArrayToVector(JNIEnv* env, jobjectArray arr) {
@@ -100,6 +114,7 @@ Java_org_pjsip_gsm2sip_Gsm2SipJni_nativeCreateAudioPorts(
                 static_cast<uint32_t>(targetFrames),
                 static_cast<uint32_t>(maxFrames));
             p8->create("gsm-audio-8k");
+            std::atomic_store_explicit(&g_queues8k, p8->queues(), std::memory_order_release);
             g_port8k = std::move(p8);
         }
         if (!g_port16k) {
@@ -108,6 +123,7 @@ Java_org_pjsip_gsm2sip_Gsm2SipJni_nativeCreateAudioPorts(
                 static_cast<uint32_t>(targetFrames),
                 static_cast<uint32_t>(maxFrames));
             p16->create("gsm-audio-16k");
+            std::atomic_store_explicit(&g_queues16k, p16->queues(), std::memory_order_release);
             g_port16k = std::move(p16);
         }
         return 0;
@@ -121,6 +137,10 @@ Java_org_pjsip_gsm2sip_Gsm2SipJni_nativeCreateAudioPorts(
 JNIEXPORT void JNICALL
 Java_org_pjsip_gsm2sip_Gsm2SipJni_nativeDestroyAudioPorts(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lock(g_portsMutex);
+    std::atomic_store_explicit(
+        &g_queues8k, std::shared_ptr<gsm2sip::GsmAudioPort::Queues>{}, std::memory_order_release);
+    std::atomic_store_explicit(
+        &g_queues16k, std::shared_ptr<gsm2sip::GsmAudioPort::Queues>{}, std::memory_order_release);
     if (g_port8k) {
         g_port8k->destroy();
         g_port8k.reset();
@@ -186,39 +206,41 @@ Java_org_pjsip_gsm2sip_Gsm2SipJni_nativeResetAudioSession(
 
 /**
  * Zero-copy DirectByteBuffer push into uplink FrameQueue (GSM capture -> SIP).
- * Does NOT acquire g_portsMutex on the queue itself; obtains shared_ptr briefly.
- * Safe to call from unregistered Kotlin audio threads (no pjlib calls).
+ * Lock-free on the audio hot path (no g_portsMutex, no pjlib calls); falls back
+ * to an aligned stack copy if the DirectByteBuffer address is not 2-byte aligned.
  */
 JNIEXPORT jboolean JNICALL
 Java_org_pjsip_gsm2sip_Gsm2SipJni_nativePushUplinkFrame(
     JNIEnv* env, jclass, jint sampleRateHz, jobject directBuf, jint byteCount, jint generation) {
-    if (!directBuf || byteCount <= 0) {
+    if (!directBuf || byteCount <= 0 || (byteCount % static_cast<jint>(sizeof(int16_t))) != 0) {
         return JNI_FALSE;
     }
-    auto* raw = static_cast<const int16_t*>(env->GetDirectBufferAddress(directBuf));
+    void* rawPtr = env->GetDirectBufferAddress(directBuf);
     const jlong cap = env->GetDirectBufferCapacity(directBuf);
-    if (!raw || cap < byteCount) {
+    if (!rawPtr || cap < byteCount) {
         return JNI_FALSE;
     }
 
-    std::shared_ptr<gsm2sip::GsmAudioPort::Queues> queues;
-    {
-        std::lock_guard<std::mutex> lock(g_portsMutex);
-        auto* port = selectPortLocked(sampleRateHz);
-        if (port) {
-            queues = port->queues();
-        }
-    }
+    const auto queues = loadQueues(sampleRateHz);
     if (!queues) {
         return JNI_FALSE;
     }
     const size_t sampleCount = static_cast<size_t>(byteCount) / sizeof(int16_t);
-    const bool ok = queues->uplink.push(raw, sampleCount, static_cast<uint32_t>(generation));
+    bool ok = false;
+    if ((reinterpret_cast<uintptr_t>(rawPtr) % alignof(int16_t)) == 0) {
+        ok = queues->uplink.push(
+            static_cast<const int16_t*>(rawPtr), sampleCount, static_cast<uint32_t>(generation));
+    } else if (sampleCount <= gsm2sip::FrameQueue::kMaxSamplesPerFrame) {
+        int16_t aligned[gsm2sip::FrameQueue::kMaxSamplesPerFrame];
+        std::memcpy(aligned, rawPtr, static_cast<size_t>(byteCount));
+        ok = queues->uplink.push(aligned, sampleCount, static_cast<uint32_t>(generation));
+    }
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 /**
  * Zero-copy DirectByteBuffer pop from downlink FrameQueue (SIP -> GSM playback).
+ * Lock-free on the audio hot path (no g_portsMutex, no pjlib calls).
  * Returns bitmask:
  *   bit 0 (1): real audio popped (0 = underrun, buffer filled with exact zeros)
  *   bit 1 (2): queue had been empty since last real pop (fade-in trigger)
@@ -227,29 +249,31 @@ Java_org_pjsip_gsm2sip_Gsm2SipJni_nativePushUplinkFrame(
 JNIEXPORT jint JNICALL
 Java_org_pjsip_gsm2sip_Gsm2SipJni_nativePopDownlinkFrame(
     JNIEnv* env, jclass, jint sampleRateHz, jobject directBuf, jint byteCount) {
-    if (!directBuf || byteCount <= 0) {
+    if (!directBuf || byteCount <= 0 || (byteCount % static_cast<jint>(sizeof(int16_t))) != 0) {
         return -1;
     }
-    auto* raw = static_cast<int16_t*>(env->GetDirectBufferAddress(directBuf));
+    void* rawPtr = env->GetDirectBufferAddress(directBuf);
     const jlong cap = env->GetDirectBufferCapacity(directBuf);
-    if (!raw || cap < byteCount) {
+    if (!rawPtr || cap < byteCount) {
         return -1;
     }
 
-    std::shared_ptr<gsm2sip::GsmAudioPort::Queues> queues;
-    {
-        std::lock_guard<std::mutex> lock(g_portsMutex);
-        auto* port = selectPortLocked(sampleRateHz);
-        if (port) {
-            queues = port->queues();
-        }
-    }
+    const auto queues = loadQueues(sampleRateHz);
     if (!queues) {
         return -1;
     }
     const size_t sampleCount = static_cast<size_t>(byteCount) / sizeof(int16_t);
     bool wasEmpty = false;
-    const bool gotAudio = queues->downlink.pop(raw, sampleCount, &wasEmpty);
+    bool gotAudio = false;
+    if ((reinterpret_cast<uintptr_t>(rawPtr) % alignof(int16_t)) == 0) {
+        gotAudio = queues->downlink.pop(static_cast<int16_t*>(rawPtr), sampleCount, &wasEmpty);
+    } else if (sampleCount <= gsm2sip::FrameQueue::kMaxSamplesPerFrame) {
+        int16_t aligned[gsm2sip::FrameQueue::kMaxSamplesPerFrame];
+        gotAudio = queues->downlink.pop(aligned, sampleCount, &wasEmpty);
+        std::memcpy(rawPtr, aligned, static_cast<size_t>(byteCount));
+    } else {
+        return -1;
+    }
     return (gotAudio ? 1 : 0) | (wasEmpty ? 2 : 0);
 }
 
@@ -260,14 +284,7 @@ Java_org_pjsip_gsm2sip_Gsm2SipJni_nativePopDownlinkFrame(
  */
 JNIEXPORT jlongArray JNICALL
 Java_org_pjsip_gsm2sip_Gsm2SipJni_nativeGetQueueStats(JNIEnv* env, jclass, jint sampleRateHz) {
-    std::shared_ptr<gsm2sip::GsmAudioPort::Queues> queues;
-    {
-        std::lock_guard<std::mutex> lock(g_portsMutex);
-        auto* port = selectPortLocked(sampleRateHz);
-        if (port) {
-            queues = port->queues();
-        }
-    }
+    const auto queues = loadQueues(sampleRateHz);
 
     jlong vals[12]{};
     if (queues) {

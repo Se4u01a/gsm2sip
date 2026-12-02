@@ -178,6 +178,65 @@ set_default_dialer() {
 
 set_default_dialer
 
+# ── PermissionController: hidden by Magisk overlay ────
+# The module's filesystem overlay hides PermissionController's APK
+# (system/priv-app/PermissionController/.replace), so Android cannot
+# start it at all.  Previous approaches all failed:
+#   - killall: auto-restarts in ~3s
+#   - appops set --uid: overridden immediately
+#   - pm disable-user: Android still started it for service binding
+#   - Activity launch: can't get TOP state with screen locked
+#
+# With the APK hidden at the filesystem level, PermissionController
+# never runs, never sets MODE_FOREGROUND, and appops stay as set.
+#
+# Kill any instance that might have started before module mounted.
+#
+# Not on the Exynos 9820: its call audio comes straight off the DSP through
+# tinypcm, never through AudioRecord, so RECORD_AUDIO does not matter there.
+# And PermissionController lives in an APEX on its LineageOS, out of the
+# overlay's reach, so the fallback below would disable it outright — taking
+# the "default phone app" dialog the gateway is set up with along with it.
+if [ "$(getprop ro.hardware 2>/dev/null)" = "exynos9820" ]; then
+    log -t "$TAG" "PermissionController: left alone (Exynos 9820 does not record through AudioFlinger)"
+else
+    killall com.google.android.permissioncontroller 2>/dev/null
+    killall com.android.permissioncontroller 2>/dev/null
+
+    # Verify PermissionController is actually gone
+    if pm list packages 2>/dev/null | grep -q permissioncontroller; then
+        log -t "$TAG" "WARNING: PermissionController still visible to pm!"
+        # Fallback: force-disable it
+        pm disable com.android.permissioncontroller 2>/dev/null
+        pm disable com.google.android.permissioncontroller 2>/dev/null
+    else
+        log -t "$TAG" "PermissionController: hidden by Magisk overlay"
+    fi
+fi
+
+# ── Force-allow RECORD_AUDIO via appops ───────────────
+# With PermissionController gone, this setting persists permanently.
+# Set both UID-level and package-level modes for maximum compatibility.
+appops set --uid "$PKG" RECORD_AUDIO allow 2>/dev/null
+appops set "$PKG" RECORD_AUDIO allow 2>/dev/null && \
+    log -t "$TAG" "appops RECORD_AUDIO: forced allow (--uid + pkg)" || \
+    log -t "$TAG" "appops RECORD_AUDIO: failed to set"
+
+# Verification: wait 5 seconds and confirm the mode stuck.
+(
+    sleep 5
+    MODE=$(appops get "$PKG" RECORD_AUDIO 2>/dev/null)
+    log -t "$TAG" "appops RECORD_AUDIO verify: $MODE"
+    if echo "$MODE" | grep -qi "foreground\|ignore\|deny"; then
+        # Something re-revoked — kill and re-assert
+        killall com.google.android.permissioncontroller 2>/dev/null
+        killall com.android.permissioncontroller 2>/dev/null
+        appops set --uid "$PKG" RECORD_AUDIO allow 2>/dev/null
+        appops set "$PKG" RECORD_AUDIO allow 2>/dev/null
+        log -t "$TAG" "appops RECORD_AUDIO: re-asserted after revert"
+    fi
+) &
+
 # ── Auto-start gateway headless on boot (including fresh install) ─
 # On a fresh Magisk priv-app install, Android leaves the package in
 # FLAG_STOPPED so BOOT_COMPLETED is never delivered to BootReceiver and
@@ -199,13 +258,12 @@ autostart_gateway() {
             _line=$(printf '%s' "$_line" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
             case "$_line" in
                 ''|'#'*|';'*) continue ;;
-                '['*']')
-                    _sec=$(printf '%s' "$_line" | tr '[:upper:]' '[:lower:]')
-                    if [ "$_sec" = "[sip]" ]; then
-                        _in_sip=1
-                    else
-                        _in_sip=0
-                    fi
+                '['*)
+                    _sec=$(printf '%s' "$_line" | sed 's/[#;].*$//;s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')
+                    case "$_sec" in
+                        '[sip]') _in_sip=1 ;;
+                        '['*']') _in_sip=0 ;;
+                    esac
                     continue
                     ;;
             esac
@@ -213,7 +271,7 @@ autostart_gateway() {
                 _low=$(printf '%s' "$_line" | tr '[:upper:]' '[:lower:]')
                 case "$_low" in
                     autoconnect=*|autoconnect\ *|autoconnect\	*)
-                        _ac=$(printf '%s' "${_low#*=}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+                        _ac=$(printf '%s' "${_low#*=}" | sed 's/[#;].*$//;s/^[[:space:]]*//;s/[[:space:]]*$//')
                         break
                         ;;
                 esac
@@ -333,65 +391,6 @@ silence_messages && log -t "$TAG" "Silenced notifications: $MSGS"
     autostart_gateway
     silence_messages && log -t "$TAG" "Silenced notifications (second pass): $MSGS"
 ) &
-) &
-
-# ── PermissionController: hidden by Magisk overlay ────
-# The module's filesystem overlay hides PermissionController's APK
-# (system/priv-app/PermissionController/.replace), so Android cannot
-# start it at all.  Previous approaches all failed:
-#   - killall: auto-restarts in ~3s
-#   - appops set --uid: overridden immediately
-#   - pm disable-user: Android still started it for service binding
-#   - Activity launch: can't get TOP state with screen locked
-#
-# With the APK hidden at the filesystem level, PermissionController
-# never runs, never sets MODE_FOREGROUND, and appops stay as set.
-#
-# Kill any instance that might have started before module mounted.
-#
-# Not on the Exynos 9820: its call audio comes straight off the DSP through
-# tinypcm, never through AudioRecord, so RECORD_AUDIO does not matter there.
-# And PermissionController lives in an APEX on its LineageOS, out of the
-# overlay's reach, so the fallback below would disable it outright — taking
-# the "default phone app" dialog the gateway is set up with along with it.
-if [ "$(getprop ro.hardware 2>/dev/null)" = "exynos9820" ]; then
-    log -t "$TAG" "PermissionController: left alone (Exynos 9820 does not record through AudioFlinger)"
-else
-    killall com.google.android.permissioncontroller 2>/dev/null
-    killall com.android.permissioncontroller 2>/dev/null
-
-    # Verify PermissionController is actually gone
-    if pm list packages 2>/dev/null | grep -q permissioncontroller; then
-        log -t "$TAG" "WARNING: PermissionController still visible to pm!"
-        # Fallback: force-disable it
-        pm disable com.android.permissioncontroller 2>/dev/null
-        pm disable com.google.android.permissioncontroller 2>/dev/null
-    else
-        log -t "$TAG" "PermissionController: hidden by Magisk overlay"
-    fi
-fi
-
-# ── Force-allow RECORD_AUDIO via appops ───────────────
-# With PermissionController gone, this setting persists permanently.
-# Set both UID-level and package-level modes for maximum compatibility.
-appops set --uid "$PKG" RECORD_AUDIO allow 2>/dev/null
-appops set "$PKG" RECORD_AUDIO allow 2>/dev/null && \
-    log -t "$TAG" "appops RECORD_AUDIO: forced allow (--uid + pkg)" || \
-    log -t "$TAG" "appops RECORD_AUDIO: failed to set"
-
-# Verification: wait 5 seconds and confirm the mode stuck.
-(
-    sleep 5
-    MODE=$(appops get "$PKG" RECORD_AUDIO 2>/dev/null)
-    log -t "$TAG" "appops RECORD_AUDIO verify: $MODE"
-    if echo "$MODE" | grep -qi "foreground\|ignore\|deny"; then
-        # Something re-revoked — kill and re-assert
-        killall com.google.android.permissioncontroller 2>/dev/null
-        killall com.android.permissioncontroller 2>/dev/null
-        appops set --uid "$PKG" RECORD_AUDIO allow 2>/dev/null
-        appops set "$PKG" RECORD_AUDIO allow 2>/dev/null
-        log -t "$TAG" "appops RECORD_AUDIO: re-asserted after revert"
-    fi
 ) &
 
 # ── Ensure tinymix is available ────────────────────────
