@@ -2046,14 +2046,88 @@ class PjCallOrchestratorTest {
 
   @Test
   fun defaultAudioFlingerDumpCommandUsesBoundedDumpsysTimeoutShorterThanRootShellTimeout() {
+    val cmd = PjCallOrchestrator.AUDIO_FLINGER_DUMP_CMD
     assertTrue(
-      "Expected bounded dumpsys timeout (-t 1) in '${PjCallOrchestrator.AUDIO_FLINGER_DUMP_CMD}'",
-      PjCallOrchestrator.AUDIO_FLINGER_DUMP_CMD.contains("dumpsys -t 1 media.audio_flinger")
+      "Expected kernel SIGKILL timeout around dumpsys -t 1 in '$cmd'",
+      cmd.contains("timeout -s KILL 2 dumpsys -t 1 media.audio_flinger </dev/null 2>&1")
     )
     assertTrue(
-      "RootShell timeout (${PjCallOrchestrator.AUDIO_FLINGER_DUMP_TIMEOUT_MS}ms) must exceed dumpsys -t 1",
-      PjCallOrchestrator.AUDIO_FLINGER_DUMP_TIMEOUT_MS >= 3_000L
+      "Expected POSIX kill -9 fallback in '$cmd'",
+      cmd.contains("kill -9") && cmd.contains("dumpsys -t 1 media.audio_flinger </dev/null 2>&1")
     )
+    assertTrue(
+      "Expected trailing '; echo' newline guard for RootShell marker in '$cmd'",
+      cmd.endsWith("; echo")
+    )
+    assertTrue(
+      "RootShell timeout (${PjCallOrchestrator.AUDIO_FLINGER_DUMP_TIMEOUT_MS}ms) must safely exceed 2s SIGKILL cap",
+      PjCallOrchestrator.AUDIO_FLINGER_DUMP_TIMEOUT_MS >= 5_000L
+    )
+  }
+
+  @Test
+  fun halDrainSurfacesDumpTimeoutDiagnosticWhenNoOutputThreadsReturned() {
+    val context = RuntimeEnvironment.getApplication()
+    context.getSharedPreferences("gateway", Context.MODE_PRIVATE).edit()
+      .putBoolean("stage1_sip_only", false).commit()
+
+    val engine = TestEngine()
+    val logs = CopyOnWriteArrayList<String>()
+    val audioStartedLatch = CountDownLatch(1)
+    val drainTimeoutLogLatch = CountDownLatch(1)
+
+    val bridge = PjCallOrchestrator(
+      context = context,
+      sipEngine = engine,
+      audioMode = Stage1AudioMode.GSM_BRIDGE,
+      audioSessionFactory = { rate, gen, statProvider ->
+        FakeAudioSession(
+          portRateHz = rate,
+          generation = gen,
+          streamStatProvider = statProvider,
+          onStartHook = { audioStartedLatch.countDown() }
+        )
+      },
+      ensureAppOps = {},
+      audioStopSettleDelayMsProvider = { 90L },
+      audioFlingerDumpProvider = {
+        "\n*** SERVICE 'media.audio_flinger' DUMP TIMEOUT (1000ms) EXPIRED ***\n"
+      },
+      gsmDialer = { _, _, _ -> true },
+      gsmAnswerer = {},
+      gsmRejecter = {},
+      gsmHanger = {},
+      halDrainPollIntervalMs = 10L,
+      gsmWatchdogIntervalMs = 0L,
+      rtpWatchdogIntervalMs = 0L
+    )
+    bridge.logListener = { msg ->
+      logs.add(msg)
+      if (msg.contains("Audio HAL TELEPHONY_TX drain timed out")) {
+        drainTimeoutLogLatch.countDown()
+      }
+    }
+
+    val handle = SipCallHandle(1, 95)
+    val gsm = fakeCallWithState(Call.STATE_ACTIVE)
+    bridge.start()
+    try {
+      bridge.onIncomingCall(SipIncomingInvite(handle, "", "", "+79991234567", null))
+      bridge.onGsmCallActive(gsm)
+      bridge.onCallMediaActive(handle, 2, "PCMA", 8000)
+      bridge.onCallProgress(handle, SipCallProgressState.CONFIRMED, 200, "OK")
+      assertTrue("Audio session did not start", audioStartedLatch.await(2, TimeUnit.SECONDS))
+
+      bridge.onCallEnded(SipCallEndInfo(handle, 200, "BYE"))
+      assertTrue("Drain timeout log did not fire", drainTimeoutLogLatch.await(2, TimeUnit.SECONDS))
+    } finally {
+      bridge.stop()
+    }
+
+    val timeoutLine = logs.firstOrNull { it.contains("Audio HAL TELEPHONY_TX drain timed out") }
+    assertTrue("Expected timeout log line", timeoutLine != null)
+    assertTrue("Expected no-output-threads diagnostic in '$timeoutLine'", timeoutLine!!.contains("dump=no-output-threads"))
+    assertTrue("Expected DUMP TIMEOUT detail in '$timeoutLine'", timeoutLine.contains("DUMP TIMEOUT"))
   }
 
   private class FakeAudioSession(

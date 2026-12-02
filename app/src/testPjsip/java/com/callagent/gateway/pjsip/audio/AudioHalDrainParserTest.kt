@@ -9,6 +9,7 @@ class AudioHalDrainParserTest {
 
   @Test
   fun `blank or empty dumpsys returns false`() {
+    assertFalse(AudioHalDrainParser.hasUsableOutput(""))
     assertFalse(AudioHalDrainParser.isTelephonyTxReady(""))
     assertFalse(AudioHalDrainParser.isTelephonyTxReady("   \n\t  "))
   }
@@ -22,6 +23,7 @@ class AudioHalDrainParserTest {
         Hal stream dump:
           Standby: yes
     """.trimIndent()
+    assertTrue(AudioHalDrainParser.hasUsableOutput(dump))
     assertTrue(AudioHalDrainParser.isTelephonyTxReady(dump))
   }
 
@@ -137,6 +139,62 @@ class AudioHalDrainParserTest {
          12-01 18:37:19.998 CFG_EVENT_CREATE_AUDIO_PATCH: old device 0x10000 (AUDIO_DEVICE_OUT_TELEPHONY_TX) new device 0x2 (AUDIO_DEVICE_OUT_SPEAKER)
     """.trimIndent()
     assertTrue(AudioHalDrainParser.isTelephonyTxReady(dump))
+  }
+
+  @Test
+  fun `error-only or timeout-only dumpsys without output threads is not ready and surfaces reason`() {
+    val timeoutOnly = "\n*** SERVICE 'media.audio_flinger' DUMP TIMEOUT (1000ms) EXPIRED ***\n"
+    assertFalse(AudioHalDrainParser.hasUsableOutput(timeoutOnly))
+    assertFalse(AudioHalDrainParser.isTelephonyTxReady(timeoutOnly))
+    val timeoutSummary = AudioHalDrainParser.describeTelephonyTxState(timeoutOnly)
+    assertTrue(
+      "Expected no-output-threads diagnostic in '$timeoutSummary'",
+      timeoutSummary.startsWith("dump=no-output-threads [")
+    )
+    assertTrue("Expected DUMP TIMEOUT text in '$timeoutSummary'", timeoutSummary.contains("DUMP TIMEOUT"))
+
+    val serviceErr = "Can't find service: media.audio_flinger"
+    assertFalse(AudioHalDrainParser.isTelephonyTxReady(serviceErr))
+    assertEquals(
+      "dump=no-output-threads [Can't find service: media.audio_flinger]",
+      AudioHalDrainParser.describeTelephonyTxState(serviceErr)
+    )
+  }
+
+  @Test
+  fun `timeout before reaching TELEPHONY_TX is not ready while trailing timeout after drained TELEPHONY_TX is ready`() {
+    val timedOutBeforeTx = """
+      Output thread 0x7a11110000, name AudioOut_D:
+        Standby: yes
+        Output devices: 0x1 (AUDIO_DEVICE_OUT_EARPIECE)
+        Blocked in write: no
+        Hal stream dump:
+          Standby: yes
+
+      *** SERVICE 'media.audio_flinger' DUMP TIMEOUT (1000ms) EXPIRED ***
+    """.trimIndent()
+    assertTrue(AudioHalDrainParser.hasUsableOutput(timedOutBeforeTx))
+    assertFalse(AudioHalDrainParser.isTelephonyTxReady(timedOutBeforeTx))
+    assertEquals(
+      "blocks=0 (dump timeout before TELEPHONY_TX)",
+      AudioHalDrainParser.describeTelephonyTxState(timedOutBeforeTx)
+    )
+
+    val timedOutAfterDrainedTx = """
+      Output thread 0x7a11110000, name AudioOut_1D:
+        Standby: yes
+        Output devices: 0x10000 (AUDIO_DEVICE_OUT_TELEPHONY_TX)
+        Blocked in write: no
+        Hal stream dump:
+          StreamOut:
+            Standby: yes
+      Output thread 0x7a33330000, name AudioOut_D:
+        Standby: no
+        Output devices: 0x1 (AUDIO_DEVICE_OUT_EARPIECE)
+
+      *** SERVICE 'media.audio_flinger' DUMP TIMEOUT (1000ms) EXPIRED ***
+    """.trimIndent()
+    assertTrue(AudioHalDrainParser.isTelephonyTxReady(timedOutAfterDrainedTx))
   }
 
   @Test

@@ -1066,8 +1066,17 @@ class PjCallOrchestrator(
             }
             return@execute
           }
+          val baseSleepMs = if (AudioHalDrainParser.hasUsableOutput(dump)) {
+            halDrainPollIntervalMs
+          } else if (halDrainPollIntervalMs >= HAL_DRAIN_POLL_INTERVAL_MS) {
+            HAL_DRAIN_FAILED_POLL_INTERVAL_MS
+          } else {
+            halDrainPollIntervalMs * 5L
+          }
+          val remainingMs = (deadlineNs - System.nanoTime()) / 1_000_000L
+          if (remainingMs <= 0L) continue
           try {
-            Thread.sleep(halDrainPollIntervalMs)
+            Thread.sleep(minOf(baseSleepMs, remainingMs))
           } catch (_: InterruptedException) {
             return@execute
           }
@@ -1494,9 +1503,22 @@ class PjCallOrchestrator(
     private const val GSM_DIAL_TIMEOUT_MS = 45_000L
     private const val GSM_WATCHDOG_INTERVAL_MS = 250L
     private const val RTP_WATCHDOG_INTERVAL_MS = 2_000L
-    internal const val AUDIO_FLINGER_DUMP_CMD = "dumpsys -t 1 media.audio_flinger 2>/dev/null"
-    internal const val AUDIO_FLINGER_DUMP_TIMEOUT_MS = 3_500L
+    // Hard kernel-enforced SIGKILL cap (2s) around `dumpsys -t 1` so `RootShell` (5s) never
+    // times out or respawns `su` if `dumpsys` hangs in `stopDumpThread`/`exit()`/`checkService()`.
+    // `dumpsys` streams chunks via unbuffered `WriteFully(STDOUT_FILENO)`, so output written
+    // before SIGKILL stays intact; `</dev/null` protects `su`'s stdin pipe, `2>&1` surfaces
+    // diagnostics, and trailing `; echo` guarantees RootShell's DONE marker starts on a new line.
+    internal const val AUDIO_FLINGER_DUMP_CMD =
+      "if command -v timeout >/dev/null 2>&1; then " +
+        "timeout -s KILL 2 dumpsys -t 1 media.audio_flinger </dev/null 2>&1; " +
+        "else " +
+        "(dumpsys -t 1 media.audio_flinger </dev/null 2>&1 & p=\$!; " +
+        "(sleep 2; kill -9 \$p 2>/dev/null) </dev/null >/dev/null 2>&1 & w=\$!; " +
+        "wait \$p 2>/dev/null; kill \$w 2>/dev/null); " +
+        "fi; echo"
+    internal const val AUDIO_FLINGER_DUMP_TIMEOUT_MS = 5_000L
     private const val HAL_DRAIN_POLL_INTERVAL_MS = 100L
+    private const val HAL_DRAIN_FAILED_POLL_INTERVAL_MS = 500L
     private const val AUDIO_READY_WAIT_TIMEOUT_MS = 30_000L
     private const val GSM_DISCONNECT_CAUSE_GRACE_MS = 500L
     private const val ORPHAN_DIAL_WINDOW_MS = 30_000L

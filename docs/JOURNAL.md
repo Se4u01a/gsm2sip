@@ -537,3 +537,28 @@
   - `gateway.apk` (`12 075 514` байт): SHA-256 `2aacd5961f90aec1ce856e55b48a69d018dc4b1fb557ba160002420d750c6380`
   - `gateway-magisk.zip` (`9 254 346` байт): SHA-256 `813cbb6c486a2f2b90e3ff3760b17f3028211c7f522c4c5342e725b43cc2ee29`
 - Полевая проверка на Poco X3 NFC (чистая установка `gateway-magisk.zip` + перезагрузка + автоматический SSH-деплой `gateway.ini` без касания телефона) ожидает прогона на устройстве.
+## 2026-12-02 — `F5`: Жёсткий `SIGKILL`-лимит для `dumpsys media.audio_flinger`, защита `RootShell` и диагностика HAL drain
+
+### Причина проблемы (`faklsjdfklas.log`)
+Полевой лог с Poco X3 NFC (SM6150, LineageOS Android 15) показал, что даже после перехода на `dumpsys -t 1 media.audio_flinger 2>/dev/null` (`F1`) проба HAL drain 6 раз подряд упиралась в 3500 мс таймаут `RootShell`, каждый раз убивая/перезапуская `su` (`gen 6..11`) и завершаясь через 18 с строкой `WARN: Audio HAL TELEPHONY_TX drain timed out after 18000ms (dump=empty)`.
+Причины по исходникам AOSP `frameworks/native/cmds/dumpsys/dumpsys.cpp` и `RootShell.kt`:
+1. `Dumpsys::writeDump()` пишет вывод кусками напрямую через небуферизованный `android::base::WriteFully(STDOUT_FILENO, ...)`, однако сам процесс `dumpsys` не гарантирует выход за 1 с: при закрытии pipe удалённой стороной до возврата Binder IPC `stopDumpThread(true)` вызывает `activeThread_.join()`, `Dumpsys::main()` выходит через `return 0` (C++ `exit()` / разрушение `libbinder` вместо `_exit(0)`), а `sm_->checkService()` выполняется вне таймера `-t`.
+2. Когда `RootShell.execForOutput(..., 3500L)` срабатывал по таймауту, он отбрасывал весь уже записанный в pipe вывод (`dump=empty`), убивал только `su` (оставляя осиротевший `dumpsys` конкурировать за dump-мьютекс `audioserver`) и респавнил `su` 6 раз подряд.
+3. Дополнительно выявлена тонкая ошибка протокола `RootShell`: если принудительно убитый `dumpsys` оборвал вывод без завершающего `\n`, следующий `echo "___ROOT_SHELL_DONE___$?"` приклеивался к хвосту последней строки и не проходил проверку `line.startsWith(MARKER)`.
+
+### Исправления
+- **`PjCallOrchestrator.kt`:**
+  - `AUDIO_FLINGER_DUMP_CMD` обёрнут в `timeout -s KILL 2 dumpsys -t 1 media.audio_flinger </dev/null 2>&1` (синтаксис проверен по исходникам Android Toybox и Magisk BusyBox 1.36.x) с чистым POSIX `sh`-fallback (`kill -9`) при отсутствии `timeout`, `</dev/null` для защиты stdin-канала `su`, `2>&1` для сохранения диагностики и завершающим `; echo` для гарантии новой строки перед маркером `RootShell`.
+  - `AUDIO_FLINGER_DUMP_TIMEOUT_MS` увеличен с `3_500L` до `5_000L` (строго выше 2-секундного `SIGKILL`-лимита с запасом 3 с на очередь `RootShell`, чтобы `su` больше никогда не сбрасывался).
+  - В `onAudioSessionStopped()` при пробах без строк `Output devices:` (`!AudioHalDrainParser.hasUsableOutput(dump)`) используется щадящий backoff-интервал `HAL_DRAIN_FAILED_POLL_INTERVAL_MS = 500L` (с ограничением по остатку до `deadlineNs`) вместо плотного опроса раз в 100 мс.
+- **`AudioHalDrainParser.kt`:** добавлены `hasUsableOutput(...)`, защита от ложного `ready` при ошибках/таймаутах без `Output devices:` и при `DUMP TIMEOUT` до секции `TELEPHONY_TX` (с сохранением `ready = true`, если все блоки `AUDIO_DEVICE_OUT_TELEPHONY_TX` уже перешли в `Standby: yes` до хвостового таймаута `EARPIECE`), а `describeTelephonyTxState(...)` теперь явно выводит `dump=no-output-threads [...]` или `blocks=0 (dump timeout before TELEPHONY_TX)`.
+- Добавлены 3 регрессионных теста (`AudioHalDrainParserTest` +2: `11/11`, `PjCallOrchestratorTest` +1: `32/32`).
+
+### Фактически запущенные проверки
+- `.\tools\Dev.ps1 check` — PASS (`106` управляемых файлов, `5/5` Python-тестов, `2/2` Windows host CTest).
+- Docker `/bin/sh` smoke-тест точного `AUDIO_FLINGER_DUMP_CMD` против заглушки `dumpsys` (игнорирующей `SIGTERM` и обрывающей вывод без `\n`): `SYNTAX_OK`, `PRIMARY_ELAPSED=2s` (`PRIMARY_OK`), `FALLBACK_HANG_ELAPSED=2s` (`FALLBACK_HANG_OK`), `FALLBACK_FAST_ELAPSED=0s` (`FALLBACK_FAST_OK`), сохранены `AUDIO_DEVICE_OUT_TELEPHONY_TX`, `Standby: yes` и `^___ROOT_SHELL_DONE___`.
+- Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `2m 3s`, **191/191** в 28 классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 предупреждений компилятора).
+- Docker `SKIP_INSTALL=1 ./build.sh release` — PASS (`BUILD SUCCESSFUL` за `43s`), пересобраны и верифицированы локальные артефакты (`zip testzip=None`, встроенный `Gateway.apk` побитно совпадает с `gateway.apk`):
+  - `gateway.apk` (`12 075 514` байт): SHA-256 `63b1f9ffe4d3f1cc74fc2efe567b650c0ed66c6edb5239992b29b555dfe12a13`
+  - `gateway-magisk.zip` (`9 255 298` байт): SHA-256 `9199eb858d069e8075f1f48a9c7bce1827cdd3e1488c23172b59791f9a6af41f`
+- Полевая проверка отсутствия респавнов `RootShell` и быстрого `Audio HAL TELEPHONY_TX ready` на Poco X3 NFC ожидает установки обновлённого `gateway-magisk.zip`.

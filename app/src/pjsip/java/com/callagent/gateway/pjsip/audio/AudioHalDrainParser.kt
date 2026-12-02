@@ -7,6 +7,8 @@ package com.callagent.gateway.pjsip.audio
 object AudioHalDrainParser {
 
   private val OUTPUT_BLOCK_SPLIT = Regex("(?=\\r?\\n\\s*Output devices:)")
+  private val OUTPUT_DEVICES_LINE = Regex("(?m)^\\s*Output devices:")
+  private val DUMP_TIMEOUT_MARKER = Regex("DUMP TIMEOUT", RegexOption.IGNORE_CASE)
   private val NEXT_THREAD_SECTION = Regex(
     "(?m)^(?:Output|Input|Direct output|Offload|Mmap|Duplicating)\\s+thread\\b"
   )
@@ -44,26 +46,56 @@ object AudioHalDrainParser {
   }
 
   /**
-   * Returns true iff [audioFlingerDump] is non-blank and either contains no
-   * `AUDIO_DEVICE_OUT_TELEPHONY_TX` output blocks, or every such block reports
-   * `Blocked in write: no` and `Standby: yes` inside its `Hal stream dump:` section.
+   * Returns true iff [audioFlingerDump] contains at least one `Output devices:` thread header
+   * (as opposed to an empty response, shell/binder error, or timeout before any output thread).
+   */
+  fun hasUsableOutput(audioFlingerDump: String): Boolean {
+    if (audioFlingerDump.isBlank()) return false
+    return OUTPUT_DEVICES_LINE.containsMatchIn(audioFlingerDump)
+  }
+
+  /**
+   * Returns true iff [audioFlingerDump] contains usable output-thread sections and either:
+   *  - has `AUDIO_DEVICE_OUT_TELEPHONY_TX` blocks and every such block reports
+   *    `Blocked in write: no` and `Standby: yes` inside its `Hal stream dump:` section
+   *    (even if a later trailing thread hit `DUMP TIMEOUT`), or
+   *  - has no `AUDIO_DEVICE_OUT_TELEPHONY_TX` blocks and did not hit `DUMP TIMEOUT` before
+   *    finishing the thread list.
    */
   fun isTelephonyTxReady(audioFlingerDump: String): Boolean {
-    if (audioFlingerDump.isBlank()) return false
+    if (!hasUsableOutput(audioFlingerDump)) return false
     val blocks = extractTelephonyTxBlocks(audioFlingerDump)
-    return blocks.isEmpty() || blocks.all { block ->
+    if (blocks.isEmpty()) {
+      return !DUMP_TIMEOUT_MARKER.containsMatchIn(audioFlingerDump)
+    }
+    return blocks.all { block ->
       block.contains("Blocked in write: no") && isHalStandbyYes(block)
     }
   }
 
   /**
    * Build a compact one-line diagnostic summary of `AUDIO_DEVICE_OUT_TELEPHONY_TX`
-   * blocks in [audioFlingerDump] for timeout logging.
+   * blocks (or dump failure reason) in [audioFlingerDump] for timeout logging.
    */
   fun describeTelephonyTxState(audioFlingerDump: String, maxChars: Int = 240): String {
     if (audioFlingerDump.isBlank()) return "dump=empty"
+    if (!hasUsableOutput(audioFlingerDump)) {
+      val snippet = audioFlingerDump.lineSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .take(2)
+        .joinToString("; ")
+      val full = "dump=no-output-threads [$snippet]"
+      return if (full.length <= maxChars) full else full.take(maxChars - 3) + "..."
+    }
     val blocks = extractTelephonyTxBlocks(audioFlingerDump)
-    if (blocks.isEmpty()) return "blocks=0 (ready)"
+    if (blocks.isEmpty()) {
+      return if (DUMP_TIMEOUT_MARKER.containsMatchIn(audioFlingerDump)) {
+        "blocks=0 (dump timeout before TELEPHONY_TX)"
+      } else {
+        "blocks=0 (ready)"
+      }
+    }
     val summary = blocks.mapIndexed { idx, block ->
       val keyLines = block.lineSequence()
         .map { it.trim() }

@@ -406,3 +406,20 @@
   - Docker `sh -n magisk/service.sh && bash -n tools/push-config.sh` + функциональный тест POSIX-парсера `autoconnect` под `/bin/sh` и stub-`adb` тест `tools/push-config.sh` — PASS;
   - Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `55s`, **188/188** в 28 классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 новых предупреждений);
   - Docker `SKIP_INSTALL=1 ./build.sh release` — PASS (`44s`), пересобраны и верифицированы локальные `gateway.apk` и `gateway-magisk.zip` (внутри `service.sh` с `set_default_dialer` и `autostart_gateway`).
+### F5. Жёсткий `SIGKILL`-лимит для `dumpsys media.audio_flinger`, защита `RootShell` и диагностика HAL drain
+- **Статус:** `DONE`
+- **Зависимости:** `F1`, `F4`
+- **Цель:** устранить шторм таймаутов `RootShell` (`execForOutput timed out after 3500ms: dumpsys -t 1 media.audio_flinger`, 6 респавнов `su` `gen 6..11`) и 18-секундный `Audio HAL TELEPHONY_TX drain timed out after 18000ms (dump=empty)` на Poco X3 NFC (SM6150, LineageOS Android 15), когда `dumpsys -t 1` зависает сверх `-t 1` при `stopDumpThread(true)` (`activeThread_.join()`), C++ `exit()`-теардауне или `checkService()`.
+- **Изменения:**
+  - `PjCallOrchestrator.kt`:
+    - `AUDIO_FLINGER_DUMP_CMD` обёрнут в ядерный `SIGKILL`-лимит `timeout -s KILL 2 dumpsys -t 1 media.audio_flinger </dev/null 2>&1` (с чистым POSIX `sh`-fallback на `kill -9` при отсутствии `timeout`) и завершающим `; echo`, чтобы `RootShell` гарантированно получал весь сброшенный через небуферизованный `WriteFully(STDOUT_FILENO, ...)` вывод и маркер `___ROOT_SHELL_DONE___` с начала новой строки даже при обрыве посреди строки, а `dumpsys` не мог читать stdin-поток команд `su`;
+    - `AUDIO_FLINGER_DUMP_TIMEOUT_MS` поднят с `3_500L` до `5_000L` (строго выше 2-секундного `SIGKILL`-предела с запасом 3 с на очередь `RootShell`, исключая сбросы и респавны `su`);
+    - в `onAudioSessionStopped()` добавлен щадящий интервал `HAL_DRAIN_FAILED_POLL_INTERVAL_MS = 500L` (вместо 100 мс) при неуспешных/пустых пробах (`!AudioHalDrainParser.hasUsableOutput(dump)`) с ограничением по оставшемуся до `deadlineNs` времени.
+  - `AudioHalDrainParser.kt`: добавлены `hasUsableOutput(...)`, защита от ложного `ready` при ошибках/таймаутах без строк `Output devices:` или при `DUMP TIMEOUT` до секции `TELEPHONY_TX` (при сохранении `ready = true`, если все блоки `AUDIO_DEVICE_OUT_TELEPHONY_TX` уже выгружены в `Standby: yes` до хвостового таймаута `EARPIECE`), и информативный вывод `dump=no-output-threads [...]` / `blocks=0 (dump timeout before TELEPHONY_TX)` в `describeTelephonyTxState(...)`.
+  - Регрессионные автотесты (+3 Kotlin/Robolectric): `AudioHalDrainParserTest` (+2: `11/11`), `PjCallOrchestratorTest` (+1: `32/32`).
+- **Критерии приёмки (выполнено):**
+  - `.\tools\Dev.ps1 check` — PASS (`106` управляемых файлов, `5/5` Python-тестов, `2/2` Windows host CTest);
+  - Docker `/bin/sh` функциональный тест `AUDIO_FLINGER_DUMP_CMD` (основная ветка `timeout -s KILL 2` и fallback `kill -9` на заглушке `dumpsys`, игнорирующей `SIGTERM` и обрывающий вывод без `
+`) — PASS (`PRIMARY_ELAPSED=2s`, `FALLBACK_HANG_ELAPSED=2s`, `FALLBACK_FAST_ELAPSED=0s`, сохранены `AUDIO_DEVICE_OUT_TELEPHONY_TX`/`Standby: yes` и `^___ROOT_SHELL_DONE___`);
+  - Docker `./gradlew --offline testPjsipDebugUnitTest --rerun assemblePjsipDebug assemblePjsipRelease --no-daemon --warning-mode=summary` — PASS (`BUILD SUCCESSFUL` за `2m 3s`, **191/191** в 28 классах, `lintVitalPjsipRelease` OK, 0 failures/errors/skipped, 0 предупреждений компилятора);
+  - Docker `SKIP_INSTALL=1 ./build.sh release` — PASS (`43s`), пересобраны и верифицированы локальные `gateway.apk` и `gateway-magisk.zip`.
